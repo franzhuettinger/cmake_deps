@@ -26,11 +26,45 @@ Results are printed as a colored tree or table in the terminal. The graph can op
 
 Requires **Python 3.9 – 3.14**. Python 3.15 is not supported yet because the `cmakelang` parser (latest release 0.6.13) fails on it. The package metadata enforces this range, so an installer on 3.15 refuses with a clear error instead of producing an empty analysis.
 
-Installing the project provides the `cmake-deps` command. Run the commands below from the repository root.
+Installing the project provides the `cmake-deps` command. You can install it straight from GitHub or from a local checkout.
 
-### As a global command-line tool (recommended)
+### Directly from GitHub
 
-With [uv](https://docs.astral.sh/uv/):
+No clone and no PyPI release are needed. pip and uv build the package straight from the repository.
+
+As a global command-line tool with [uv](https://docs.astral.sh/uv/) (recommended):
+
+```bash
+uv tool install git+https://github.com/franzhuettinger/cmake_deps.git
+```
+
+With pip, inside a virtual environment (see [below](#with-pip-in-a-virtual-environment) for why on macOS):
+
+```bash
+pip install "git+https://github.com/franzhuettinger/cmake_deps.git"
+```
+
+To install a specific branch, tag or commit, append `@<ref>` to the URL, e.g. `…/cmake_deps.git@v0.1.0`.
+
+Update to the latest version on GitHub:
+
+```bash
+uv tool upgrade cmake-deps
+```
+
+```bash
+pip install --force-reinstall --no-deps "git+https://github.com/franzhuettinger/cmake_deps.git"
+```
+
+The version number only changes with a release, so pip needs `--force-reinstall` to pick up new commits. `--no-deps` leaves the dependencies alone.
+
+### From a local checkout
+
+Run the commands in this and the following sections from the repository root.
+
+#### As a global command-line tool (recommended)
+
+With uv:
 
 ```bash
 uv tool install .
@@ -54,7 +88,7 @@ uv tool uninstall cmake-deps
 
 Alternatively with [pipx](https://pipx.pypa.io/): `pipx install .` (use `--python python3.13` if your default Python is 3.15).
 
-### With pip in a virtual environment
+#### With pip in a virtual environment
 
 Homebrew's Python on macOS does not allow `pip install` into the system interpreter (PEP 668), so use a virtual environment:
 
