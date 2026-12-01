@@ -24,11 +24,69 @@ Results are printed as a colored tree or table in the terminal. The graph can op
 
 ## Installation
 
-Requires **Python ≥ 3.9**.
+Requires **Python 3.9 – 3.14**. Python 3.15 is not supported yet because the `cmakelang` parser (latest release 0.6.13) fails on it. The package metadata enforces this range, so an installer on 3.15 refuses with a clear error instead of producing an empty analysis.
+
+Installing the project provides the `cmake-deps` command. Run the commands below from the repository root.
+
+### As a global command-line tool (recommended)
+
+With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-pip install cmakelang networkx rich typer pydot
+uv tool install .
 ```
+
+uv creates an isolated environment, picks a compatible Python (downloading one if necessary) and links `cmake-deps` into `~/.local/bin`. If that directory is not on your `PATH` yet, add it once and open a new shell:
+
+```bash
+uv tool update-shell
+```
+
+Update after pulling changes, or uninstall:
+
+```bash
+uv tool install --reinstall .
+```
+
+```bash
+uv tool uninstall cmake-deps
+```
+
+Alternatively with [pipx](https://pipx.pypa.io/): `pipx install .` (use `--python python3.13` if your default Python is 3.15).
+
+### With pip in a virtual environment
+
+Homebrew's Python on macOS does not allow `pip install` into the system interpreter (PEP 668), so use a virtual environment:
+
+```bash
+python3.13 -m venv .venv
+```
+
+```bash
+source .venv/bin/activate
+```
+
+```bash
+pip install .
+```
+
+The uv equivalent:
+
+```bash
+uv venv -p 3.13 && source .venv/bin/activate && uv pip install .
+```
+
+`cmake-deps` is then available while the environment is active. For development, `pip install -e .` (or `uv pip install -e .`) installs the project in editable mode so changes to `cmake_deps.py` take effect immediately.
+
+### Without installing
+
+The script contains [inline script metadata (PEP 723)](https://peps.python.org/pep-0723/), so uv can run it directly and installs the dependencies on the fly:
+
+```bash
+uv run cmake_deps.py SOURCE_DIR
+```
+
+### Dependencies
 
 | Library     | Purpose                                         |
 |-------------|-------------------------------------------------|
@@ -38,19 +96,15 @@ pip install cmakelang networkx rich typer pydot
 | `typer`     | Command-line interface                          |
 | `pydot`     | DOT export (only needed for `--dot`)            |
 
-The script contains [inline script metadata (PEP 723)](https://peps.python.org/pep-0723/), so it can also run without a manual install:
-
-```bash
-uv run cmake_deps.py SOURCE_DIR
-```
-
-Rendering the DOT file additionally requires [Graphviz](https://graphviz.org/), e.g. via `brew install graphviz`.
+All dependencies are installed automatically by the methods above. Rendering the DOT file additionally requires [Graphviz](https://graphviz.org/), e.g. via `brew install graphviz`.
 
 ## Usage
 
 ```bash
-python3 cmake_deps.py SOURCE_DIR [OPTIONS]
+cmake-deps SOURCE_DIR [OPTIONS]
 ```
+
+Without installing, use `uv run cmake_deps.py` instead of `cmake-deps`.
 
 `SOURCE_DIR` is the directory that contains the top-level `CMakeLists.txt`.
 
@@ -72,25 +126,25 @@ python3 cmake_deps.py SOURCE_DIR [OPTIONS]
 Overview of all targets and external packages:
 
 ```bash
-python3 cmake_deps.py ~/src/myproject
+cmake-deps ~/src/myproject
 ```
 
 Transitive dependencies of a single target:
 
 ```bash
-python3 cmake_deps.py ~/src/myproject -t myapp
+cmake-deps ~/src/myproject -t myapp
 ```
 
 File structure of the project, limited to 3 levels:
 
 ```bash
-python3 cmake_deps.py ~/src/myproject --files -d 3
+cmake-deps ~/src/myproject --files -d 3
 ```
 
 Export the graph and render it as SVG:
 
 ```bash
-python3 cmake_deps.py ~/src/myproject --dot deps.dot --json deps.json
+cmake-deps ~/src/myproject --dot deps.dot --json deps.json
 ```
 
 ```bash

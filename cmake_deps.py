@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.9"
+# requires-python = ">=3.9,<3.15"
 # dependencies = ["cmakelang", "networkx", "rich", "typer", "pydot"]
 # ///
 """
@@ -23,7 +23,7 @@ Libraries:
   rich       - tree/table output
   typer      - CLI
 
-pip install cmakelang networkx rich typer pydot
+Install: uv tool install .   (or: pip install .)
 """
 from __future__ import annotations
 
