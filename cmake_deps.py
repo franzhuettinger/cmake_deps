@@ -279,6 +279,9 @@ class Analyzer:
     def _finalize(self) -> None:
         """Classify namespaced references (Foo::Bar) that were never defined."""
         for n, d in list(self.g.nodes(data=True)):
+            # Safety net: every node must have a kind, even if a handler
+            # created it implicitly through add_edge().
+            d.setdefault("kind", Kind.UNKNOWN)
             if "::" not in n or d["kind"] not in (Kind.UNKNOWN, Kind.PACKAGE):
                 continue
             d["kind"] = Kind.PACKAGE
@@ -380,6 +383,8 @@ class Analyzer:
         if len(a) < 2:
             return
         tgt, visibility = a[0], "PUBLIC"
+        if _VAR_RE.search(tgt):
+            return  # target name is an unresolved variable
         self._add_node(tgt, Kind.UNKNOWN)
         for item in a[1:]:
             if item in _TLL_VISIBILITY:
@@ -394,7 +399,12 @@ class Analyzer:
                 self.g.add_edge(tgt, dep, relation="link", visibility=visibility)
 
     def _cmd_add_dependencies(self, a: list[str], ctx: Context) -> None:
+        if len(a) < 2 or _VAR_RE.search(a[0]):
+            return  # nothing to add, or the target name is an unresolved variable
+        self._add_node(a[0], Kind.UNKNOWN)
         for dep in _split_list(a[1:]):
+            if _VAR_RE.search(dep):
+                continue
             self._add_node(dep, Kind.UNKNOWN)
             self.g.add_edge(a[0], dep, relation="build-order")
 
