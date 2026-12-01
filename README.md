@@ -1,0 +1,173 @@
+# CMakeDeps
+
+`cmake_deps.py` **recursively determines the dependencies of a CMake project**: targets, link relationships, included files and external packages. It reads the `CMakeLists.txt` files directly (static analysis), so no `cmake` configure run and no build directory are needed.
+
+Results are printed as a colored tree or table in the terminal. The graph can optionally be exported as JSON or Graphviz DOT.
+
+---
+
+## Features
+
+- **Recursive file analysis:** follows `add_subdirectory()` and `include()` (including lookup via `CMAKE_MODULE_PATH`)
+- **Targets:** detects `add_library()`, `add_executable()` and `add_custom_target()`, including the target type (`STATIC`, `SHARED`, `INTERFACE`, `OBJECT`, `IMPORTED`, `ALIAS` …)
+- **Target dependencies:** `target_link_libraries()` (with `PUBLIC`/`PRIVATE`/`INTERFACE` visibility; the legacy `LINK_*` keywords are normalized) and `add_dependencies()`
+- **External packages:**
+  - `find_package()` (with version and components after `COMPONENTS`, `OPTIONAL_COMPONENTS` or `REQUIRED`)
+  - `pkg_check_modules()` / `pkg_search_module()` (version constraints such as `glib-2.0>=2.10` are split off; `IMPORTED_TARGET` creates a `PkgConfig::<prefix>` node)
+  - `FetchContent_Declare()` and `ExternalProject_Add()` (version taken from `GIT_TAG`)
+  - `CPMAddPackage()` / `CPMFindPackage()` (short form like `gh:user/repo@1.2.3#tag` as well as the keyword form)
+- **Variable resolution:** `set()` (including `CACHE` and `PARENT_SCOPE`), `unset()`, `list(APPEND|PREPEND)`, and nested `${${x}}` up to 5 levels
+- **Namespaced references** such as `fmt::fmt` are attached to their package (`fmt`) when it was declared
+- **Cycle detection** in the link graph
+- **List of unresolved references**, e.g. system libraries such as `pthread` or `m`
+- **Export** as JSON (networkx node-link format) or DOT (Graphviz)
+
+## Installation
+
+Requires **Python ≥ 3.9**.
+
+```bash
+pip install cmakelang networkx rich typer pydot
+```
+
+| Library     | Purpose                                         |
+|-------------|-------------------------------------------------|
+| `cmakelang` | Lexer/parser for the CMake language             |
+| `networkx`  | Graph, transitivity, cycles, JSON/DOT export    |
+| `rich`      | Tree and table output in the terminal           |
+| `typer`     | Command-line interface                          |
+| `pydot`     | DOT export (only needed for `--dot`)            |
+
+The script contains [inline script metadata (PEP 723)](https://peps.python.org/pep-0723/), so it can also run without a manual install:
+
+```bash
+uv run cmake_deps.py SOURCE_DIR
+```
+
+Rendering the DOT file additionally requires [Graphviz](https://graphviz.org/), e.g. via `brew install graphviz`.
+
+## Usage
+
+```bash
+python3 cmake_deps.py SOURCE_DIR [OPTIONS]
+```
+
+`SOURCE_DIR` is the directory that contains the top-level `CMakeLists.txt`.
+
+### Options
+
+| Option | Short | Description |
+|--------|-------|-------------|
+| `--target NAME` | `-t` | Show only the dependency tree of this target, plus the number of its transitive dependencies |
+| `--files` | | Show the file hierarchy (`add_subdirectory`/`include`) together with the targets and packages each file defines or declares |
+| `--depth N` | `-d` | Maximum tree depth (default: 99) |
+| `--full` | | Repeat subtrees that were already shown (see below) |
+| `--module-path DIR` | `-m` | Additional directory for `include()` modules; can be given multiple times |
+| `--json FILE` | | Export the complete graph as JSON |
+| `--dot FILE` | | Export the complete graph as Graphviz DOT |
+| `--help` | | Show help |
+
+### Examples
+
+Overview of all targets and external packages:
+
+```bash
+python3 cmake_deps.py ~/src/myproject
+```
+
+Transitive dependencies of a single target:
+
+```bash
+python3 cmake_deps.py ~/src/myproject -t myapp
+```
+
+File structure of the project, limited to 3 levels:
+
+```bash
+python3 cmake_deps.py ~/src/myproject --files -d 3
+```
+
+Export the graph and render it as SVG:
+
+```bash
+python3 cmake_deps.py ~/src/myproject --dot deps.dot --json deps.json
+```
+
+```bash
+dot -Tsvg deps.dot -o deps.svg
+```
+
+## Output
+
+### Default mode (without `--target` / `--files`)
+
+1. **Target forest:** one tree of link dependencies per root target, i.e. a target that no other target links to. If a group of targets only link to each other in a cycle (e.g. `app → net → app`), one of them is used as the root so the group still shows up.
+2. **"External packages" table:** package name, version, source (`find_package`, `FetchContent`, `CPM` …) and the files that declare it.
+
+All modes then print:
+
+- **Cyclic dependencies** (red), e.g. `app → net → app`
+- **Unresolved names** (yellow): referenced in `target_link_libraries()` but never defined. These are usually system libraries.
+- **Warnings**, e.g. for an `add_subdirectory()`/`include()` that was not found, or a parse error
+
+### Repeated subtrees
+
+A dependency that several targets share is expanded only the first time it appears in a tree. Later occurrences are marked `… (shown above)`. This keeps the output small for large projects, where a fully expanded tree can grow exponentially. Use `--full` to expand every occurrence.
+
+### Colors
+
+| Color   | Node kind | Meaning |
+|---------|-----------|---------|
+| Cyan    | `file`    | CMake file |
+| Green   | `target`  | Target defined in the project |
+| Magenta | `package` | External package or package component (e.g. `Qt6::Core`) |
+| Yellow  | `unknown` | Referenced but not defined |
+
+The DOT export uses light blue, pale green, plum and khaki for the same categories. Files are drawn as `note` shapes, everything else as `box`.
+
+## Graph model
+
+Internally the script builds a directed `networkx.DiGraph`. Every edge has a `relation` attribute:
+
+| `relation` | From → To | Source |
+|------------|-----------|--------|
+| `add_subdirectory` | file → file | `add_subdirectory()` |
+| `include` | file → file | `include()` |
+| `defines` | file → target | `add_library()` / `add_executable()` / `add_custom_target()` |
+| `link` | target → target/package | `target_link_libraries()`, with an additional `visibility` attribute |
+| `build-order` | target → target | `add_dependencies()` |
+| `alias` | alias target → target | `add_library(X ALIAS Y)` |
+| `find_package`, `pkg-config`, `FetchContent`, `ExternalProject`, `CPM` | file → package | the respective command |
+| `component` | package → component | `find_package(… COMPONENTS …)`, `PkgConfig::<prefix>` → module, `fmt` → `fmt::fmt` |
+
+The **link relations** `link`, `build-order`, `alias` and `component` are used for target trees, the transitive closure and cycle detection.
+
+Node attributes: `kind` (`file`/`target`/`package`/`unknown`), plus `type`, `defined_in`, `via`, `version` and `project` depending on the kind.
+
+Undefined names with a namespace (`Foo::Bar`) are classified as `package` at the end of the analysis.
+
+## Code structure
+
+| Section | Contents |
+|---------|----------|
+| **Constants** | CMake keyword sets and the edge relation groups (`LINK_RELATIONS`, `FILE_RELATIONS`, …) |
+| **CMake parsing** (`iter_commands`) | Tokenizes and parses a file with `cmakelang` and yields each command as `Command(name, args, file, line)`. Bodies of `function()`/`macro()` are skipped. |
+| **`Scope`** | Variable scope with `${VAR}` expansion and a link to its parent for `PARENT_SCOPE`. `add_subdirectory()` creates a child scope; `include()` shares the caller's scope (as CMake does). |
+| **`Context`** | State passed to each command handler: scope, current file, `CMAKE_CURRENT_SOURCE_DIR` and line number. |
+| **`Analyzer`** | Walks the files recursively and calls the matching handler `_cmd_<name>(args, ctx)` for each command. Supporting a new command means adding another `_cmd_…` method. |
+| **Graph queries** | `link_subgraph`, `transitive_deps`, `root_targets`, `find_cycles`, `declared_packages` |
+| **Output** | `dep_tree` (rich tree with cycle marker `⟲`), `print_overview`, `print_target`, `print_diagnostics`, `export_json`, `export_dot` |
+| **CLI** (`main`) | `typer` command that selects the mode and triggers the exports |
+
+## Limitations
+
+The analysis is static on purpose and therefore an approximation:
+
+- **`if()`/`else()`:** all branches are evaluated. This over-approximates, so platform-specific dependencies all appear at once.
+- **Variables:** only the commands listed under *Features* are evaluated. Values from `option()`, the environment, `string()`, `file()` or function results remain unknown. Entries with unresolved `${…}` are ignored in `target_link_libraries()`.
+- **Functions and macros:** their definitions are skipped and their calls are not evaluated. Targets created inside wrapper functions (e.g. `my_add_library()`) are therefore not detected.
+- **Each file is analyzed only once**, even if it is included from several places with different variables.
+- **Generator expressions** (`$<…>`) and linker flags (`-l…`, `-Wl,…`) are ignored.
+- **Built-in CMake modules** (e.g. `include(FetchContent)`) are not followed and are skipped silently.
+- **Contents of external packages** (e.g. sources fetched by `FetchContent`) are not analyzed, only their declaration.
+- `target_include_directories()`, `target_sources()` and similar commands are not evaluated.
