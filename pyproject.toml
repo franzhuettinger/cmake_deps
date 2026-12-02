@@ -26,4 +26,4 @@ classifiers = [
 cmake-deps = "cmake_deps:app"
 
 [tool.setuptools]
-py-modules = ["cmake_deps"]
+py-modules = ["cmake_deps", "cmake_deps_html"]

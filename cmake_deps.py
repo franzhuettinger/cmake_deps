@@ -31,6 +31,7 @@ import fnmatch
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Iterator, List, Optional
@@ -45,6 +46,8 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 from rich.tree import Tree
+
+from cmake_deps_html import render_html
 
 try:  # Python >= 3.9
     from typing import Annotated
@@ -736,6 +739,37 @@ def export_dot(g: nx.DiGraph, path: Path) -> None:
     nx.drawing.nx_pydot.write_dot(out, path)
 
 
+def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]] = None) -> None:
+    """Write a self-contained, interactive HTML tree (see cmake_deps_html)."""
+    g = an.g
+    names = sorted(g.nodes)
+    idx = {n: i for i, n in enumerate(names)}
+    nodes = [{"n": n, "k": d["kind"].value, "t": d.get("type") or d.get("via") or "",
+              "v": d.get("version", ""), "f": d.get("defined_in", "")}
+             for n, d in ((n, g.nodes[n]) for n in names)]
+    edges = [[idx[u], idx[v], d.get("relation", ""), (d.get("visibility") or "").lower()]
+             for u, v, d in g.edges(data=True)]
+    data = {
+        "title": g.nodes[top].get("project") or an.root.name,
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "nodes": nodes,
+        "edges": edges,
+        "views": {
+            "targets": {"label": "Targets", "roots": [idx[r] for r in root_targets(g)],
+                        "rels": sorted(LINK_RELATIONS),
+                        "out_label": "Depends on", "in_label": "Used by",
+                        "focus_label": "Show dependencies"},
+            "files": {"label": "Files", "roots": [idx[top]], "rels": sorted(FILE_RELATIONS),
+                      "out_label": "Includes and declares", "in_label": "Included or declared by",
+                      "focus_label": "Show contents"},
+        },
+        "cycles": [[idx[n] for n in c] for c in find_cycles(g)],
+        "warnings": an.warnings,
+        "filter": " ".join(patterns or []),
+    }
+    path.write_text(render_html(data), encoding="utf-8")
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
@@ -760,6 +794,11 @@ def main(
         "--dot", help="Export the graph as Graphviz DOT")] = None,
     json_out: Annotated[Optional[Path], typer.Option(
         "--json", help="Export the graph as JSON")] = None,
+    html_out: Annotated[Optional[Path], typer.Option(
+        "--html", help="Export an interactive, self-contained HTML tree "
+                       "(--dep becomes its initial filter)")] = None,
+    quiet: Annotated[bool, typer.Option(
+        "--quiet", "-q", help="Skip the terminal tree and diagnostics (useful with exports)")] = False,
 ) -> None:
     """Analyze SOURCE_DIR recursively and show its dependency graph."""
     top = source_dir / "CMakeLists.txt"
@@ -768,6 +807,7 @@ def main(
 
     an = Analyzer(source_dir, module_path).run()
     g = an.g
+    top_id = an._rel(top.resolve())
     dedupe = not full
 
     matches: Optional[set[str]] = None
@@ -776,19 +816,22 @@ def main(
         if not matches:
             console.print(f"[red]No dependency matches --dep {escape(', '.join(dep))}.[/]")
             raise typer.Exit(1)
+    if target and target not in g:
+        console.print(f"[red]Target '{escape(target)}' not found.[/]")
+        raise typer.Exit(1)
 
-    if files:
-        print_files(g, an._rel(top.resolve()), depth, dedupe, matches)
-    elif target:
-        if target not in g:
-            console.print(f"[red]Target '{escape(target)}' not found.[/]")
-            raise typer.Exit(1)
-        print_target(g, target, depth, dedupe, matches)
-    else:
-        print_overview(g, depth, dedupe, matches)
+    if not quiet:
+        if files:
+            print_files(g, top_id, depth, dedupe, matches)
+        elif target:
+            print_target(g, target, depth, dedupe, matches)
+        else:
+            print_overview(g, depth, dedupe, matches)
+        print_diagnostics(an, matches)
 
-    print_diagnostics(an, matches)
-
+    if html_out:
+        export_html(an, html_out, top_id, dep)
+        console.print(f"HTML → {html_out}")
     if json_out:
         export_json(g, json_out)
         console.print(f"JSON → {json_out}")

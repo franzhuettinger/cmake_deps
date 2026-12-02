@@ -20,7 +20,7 @@ Results are printed as a colored tree or table in the terminal. The graph can op
 - **Namespaced references** such as `fmt::fmt` are attached to their package (`fmt`) when it was declared
 - **Cycle detection** in the link graph
 - **List of unresolved references**, e.g. system libraries such as `pthread` or `m`
-- **Export** as JSON (networkx node-link format) or DOT (Graphviz)
+- **Export** as an interactive HTML tree (no extra tools needed), JSON (networkx node-link format) or DOT (Graphviz)
 
 ## Installation
 
@@ -130,7 +130,7 @@ uv run cmake_deps.py SOURCE_DIR
 | `typer`     | Command-line interface                          |
 | `pydot`     | DOT export (only needed for `--dot`)            |
 
-All dependencies are installed automatically by the methods above. Rendering the DOT file additionally requires [Graphviz](https://graphviz.org/), e.g. via `brew install graphviz`.
+All dependencies are installed automatically by the methods above. The HTML export needs nothing else. Only rendering the DOT file additionally requires [Graphviz](https://graphviz.org/), e.g. via `brew install graphviz`.
 
 ## Usage
 
@@ -154,6 +154,8 @@ Without installing, use `uv run cmake_deps.py` instead of `cmake-deps`.
 | `--module-path DIR` | `-m` | Additional directory for `include()` modules; can be given multiple times |
 | `--json FILE` | | Export the complete graph as JSON |
 | `--dot FILE` | | Export the complete graph as Graphviz DOT |
+| `--html FILE` | | Export an interactive, self-contained HTML tree (see [Interactive HTML tree](#interactive-html-tree)) |
+| `--quiet` | `-q` | Skip the terminal tree and diagnostics; useful together with the exports |
 | `--help` | | Show help |
 
 ### Examples
@@ -182,7 +184,17 @@ Only the targets that (transitively) depend on zlib or Qt:
 cmake-deps ~/src/myproject --dep zlib --dep Qt
 ```
 
-Export the graph and render it as SVG:
+Create an interactive HTML tree without printing to the terminal, and open it:
+
+```bash
+cmake-deps ~/src/myproject --html deps.html -q
+```
+
+```bash
+open deps.html
+```
+
+Export the graph and render it as SVG (requires Graphviz):
 
 ```bash
 cmake-deps ~/src/myproject --dot deps.dot --json deps.json
@@ -191,6 +203,19 @@ cmake-deps ~/src/myproject --dot deps.dot --json deps.json
 ```bash
 dot -Tsvg deps.dot -o deps.svg
 ```
+
+## Interactive HTML tree
+
+`--html FILE` writes a single, self-contained HTML file. It needs neither Graphviz nor a server nor internet access: the graph is embedded in the file, and everything is drawn with plain JavaScript and SVG. You can open it in any browser, attach it to a mail or put it on a wiki.
+
+- **Mind-map layout:** root targets on the left, dependencies to the right, colored like the terminal output. Line style shows the link visibility (solid public, dashed private, dotted interface).
+- **Expand and collapse** by clicking a node, or use *Expand all* / *Collapse all*. Collapsed nodes show how many children they have (`+4`). As in the terminal, a subtree that already appears higher up stays collapsed and is marked `↑ shown above`, but you can still open it.
+- **Filter field** with the same rules as `--dep`. If you pass `--dep` together with `--html`, it becomes the initial filter. Press `/` to jump into the field.
+- **Details panel:** clicking a node shows its type, version, defining file, direct dependencies and direct users, all clickable.
+- **Who uses this?** shows a reverse tree with everything that depends on the selected node, directly or transitively, e.g. all targets affected by `ZLIB::ZLIB`. In this view the filter only highlights matches instead of hiding branches.
+- **Targets / Files** switches between the link graph and the file hierarchy (`add_subdirectory`/`include` and what each file declares).
+- **Diagnostics** (cycles, unresolved names, warnings) are listed in a collapsible section in the header.
+- Light and dark mode follow the system setting.
 
 ## Output
 
@@ -222,7 +247,7 @@ In large projects even `--depth 1` can produce hundreds of lines. `--dep PATTERN
 - **Diagnostics:** only cycles on a path to a match and only matching unresolved names are listed. Warnings are always shown.
 - If no name matches any pattern, the tool reports this and exits with status 1.
 
-`--dep` only changes the terminal output; `--json` and `--dot` still export the complete graph.
+`--dep` does not reduce the exports: `--json` and `--dot` always contain the complete graph, and `--html` embeds the complete graph with `--dep` as its initial, changeable filter.
 
 ### Colors
 
@@ -266,8 +291,9 @@ Undefined names with a namespace (`Foo::Bar`) are classified as `package` at the
 | **`Context`** | State passed to each command handler: scope, current file, `CMAKE_CURRENT_SOURCE_DIR` and line number. |
 | **`Analyzer`** | Walks the files recursively and calls the matching handler `_cmd_<name>(args, ctx)` for each command. Supporting a new command means adding another `_cmd_…` method. |
 | **Graph queries** | `relation_subgraph`, `link_subgraph`, `transitive_deps`, `root_targets`, `find_cycles`, `declared_packages`, plus `match_nodes` and `relevant_nodes` for `--dep` |
-| **Output** | `dep_tree` (rich tree with cycle marker `⟲`), `print_overview`, `print_target`, `print_files`, `print_diagnostics`, `export_json`, `export_dot` |
+| **Output** | `dep_tree` (rich tree with cycle marker `⟲`), `print_overview`, `print_target`, `print_files`, `print_diagnostics`, `export_json`, `export_dot`, `export_html` |
 | **CLI** (`main`) | `typer` command that selects the mode and triggers the exports |
+| **`cmake_deps_html.py`** | HTML/CSS/JavaScript template of the interactive tree; `render_html()` embeds the graph data as JSON |
 
 ## Limitations
 
