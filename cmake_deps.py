@@ -27,6 +27,7 @@ Install: uv tool install .   (or: pip install .)
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from dataclasses import dataclass, field
@@ -59,6 +60,7 @@ app = typer.Typer(add_completion=False, help=__doc__.strip().split("\n\n")[0])
 _SKIP_TOKENS = {TokenType.WHITESPACE, TokenType.NEWLINE, TokenType.COMMENT,
                 TokenType.BRACKET_COMMENT}
 _VAR_RE = re.compile(r"\$\{([A-Za-z0-9_.+-]+)\}")
+_GLOB_CHARS = frozenset("*?[")
 
 # target_link_libraries(): visibility keywords and their normalized form
 _TLL_VISIBILITY = {
@@ -498,9 +500,43 @@ def _parse_cpm_uri(uri: str) -> tuple[str, str]:
 # --------------------------------------------------------------------------- #
 # Graph queries
 # --------------------------------------------------------------------------- #
+def relation_subgraph(g: nx.DiGraph, relations: frozenset[str]) -> nx.DiGraph:
+    """View of g restricted to edges whose relation is in `relations`."""
+    return g.edge_subgraph((u, v) for u, v, r in g.edges(data="relation") if r in relations)
+
+
 def link_subgraph(g: nx.DiGraph) -> nx.DiGraph:
     """View of g restricted to target/package dependency edges."""
-    return g.edge_subgraph((u, v) for u, v, r in g.edges(data="relation") if r in LINK_RELATIONS)
+    return relation_subgraph(g, LINK_RELATIONS)
+
+
+def match_nodes(g: nx.DiGraph, patterns: list[str]) -> set[str]:
+    """Non-file nodes whose name matches any of `patterns`.
+
+    A pattern containing *, ? or [ is a case-insensitive glob matched against
+    the whole name; any other pattern is a case-insensitive substring.
+    """
+    pats = [p.lower() for p in patterns]
+
+    def hit(name: str) -> bool:
+        n = name.lower()
+        return any(fnmatch.fnmatchcase(n, p) if _GLOB_CHARS & set(p) else p in n
+                   for p in pats)
+
+    return {n for n, k in g.nodes(data="kind") if k != Kind.FILE and hit(n)}
+
+
+def relevant_nodes(g: nx.DiGraph, relations: frozenset[str], matches: set[str]) -> set[str]:
+    """`matches` plus every node that reaches one of them along `relations`."""
+    sub = relation_subgraph(g, relations)
+    keep = set(matches)
+    stack = [m for m in matches if m in sub]
+    while stack:  # reverse BFS from all matches at once
+        for pred in sub.predecessors(stack.pop()):
+            if pred not in keep:
+                keep.add(pred)
+                stack.append(pred)
+    return keep
 
 
 def transitive_deps(g: nx.DiGraph, node: str) -> set[str]:
@@ -548,34 +584,43 @@ _DOT_COLORS = {Kind.FILE: "lightblue", Kind.TARGET: "palegreen",
                Kind.PACKAGE: "plum", Kind.UNKNOWN: "khaki"}
 
 
-def _label(g: nx.DiGraph, n: str) -> str:
+def _label(g: nx.DiGraph, n: str, highlight: bool = False) -> str:
     d = g.nodes[n]
     extra = d.get("type") or d.get("via") or ""
     if d.get("version"):
         extra += f" {d['version']}"
-    return f"[{_STYLE[d['kind']]}]{escape(n)}[/] [dim]{escape(extra)}[/]"
+    style = _STYLE[d["kind"]] + (" reverse" if highlight else "")
+    return f"[{style}]{escape(n)}[/] [dim]{escape(extra)}[/]"
 
 
-def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str],
-             max_depth: int, dedupe: bool = True) -> Tree:
+def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: int,
+             dedupe: bool = True, keep: Optional[set[str]] = None,
+             highlight: frozenset[str] | set[str] = frozenset(),
+             expanded: Optional[set[str]] = None) -> Tree:
     """Render the dependencies of `start` along `relations` as a rich Tree.
 
     With `dedupe`, a subtree already shown earlier is not expanded again;
     this keeps the output linear instead of exponential for large DAGs.
+    Pass the same `expanded` set to several calls to share that memory
+    across a forest of trees.
+    With `keep`, only nodes in that set are shown (see relevant_nodes());
+    nodes in `highlight` are rendered in reverse video.
     """
-    tree = Tree(_label(g, start))
-    expanded: set[str] = set()
+    tree = Tree(_label(g, start, start in highlight))
+    if expanded is None:
+        expanded = set()
 
     def children(node):
         return [s for s in sorted(g.successors(node))
-                if g.edges[node, s].get("relation") in relations]
+                if g.edges[node, s].get("relation") in relations
+                and (keep is None or s in keep)]
 
     def rec(node, branch, path, depth):
         if depth >= max_depth:
             return
         expanded.add(node)
         for succ in children(node):
-            text = _label(g, succ)
+            text = _label(g, succ, succ in highlight)
             if vis := g.edges[node, succ].get("visibility"):
                 text += f" [dim]({vis.lower()})[/]"
             if succ in path:
@@ -589,33 +634,72 @@ def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str],
     return tree
 
 
-def print_overview(g: nx.DiGraph, depth: int, dedupe: bool) -> None:
-    forest = Tree("[bold]Targets[/] [dim](roots = not linked by any other target)[/]")
-    for root in root_targets(g):
-        forest.add(dep_tree(g, root, LINK_RELATIONS, depth, dedupe))
+def print_overview(g: nx.DiGraph, depth: int, dedupe: bool,
+                   matches: Optional[set[str]] = None) -> None:
+    """Target forest and package table; `matches` restricts both to --dep hits."""
+    keep = relevant_nodes(g, LINK_RELATIONS, matches) if matches is not None else None
+    roots = [r for r in root_targets(g) if keep is None or r in keep]
+    title = "[bold]Targets[/] [dim](roots = not linked by any other target)[/]"
+    if keep is not None:
+        title += f" [dim]– {len(roots)} root(s) lead to a --dep match[/]"
+    forest = Tree(title)
+    expanded: set[str] = set()  # shared, so "shown above" also spans earlier roots
+    for root in roots:
+        forest.add(dep_tree(g, root, LINK_RELATIONS, depth, dedupe, keep,
+                            matches or frozenset(), expanded))
     console.print(forest)
 
+    packages = declared_packages(g)
+    if matches is not None:
+        packages = [p for p in packages if p in matches]
+        if not packages:
+            return
     table = Table("Package", "Version", "Source", "Declared in", title="External packages")
-    for n in declared_packages(g):
+    for n in packages:
         d = g.nodes[n]
         files = sorted(p for p in g.predecessors(n) if g.nodes[p]["kind"] == Kind.FILE)
         table.add_row(escape(n), escape(d.get("version", "")), d["via"], escape(", ".join(files)))
     console.print(table)
 
 
-def print_target(g: nx.DiGraph, target: str, depth: int, dedupe: bool) -> None:
-    console.print(dep_tree(g, target, LINK_RELATIONS, depth, dedupe))
-    console.print(f"\n[bold]{len(transitive_deps(g, target))}[/] transitive dependencies.")
+def print_target(g: nx.DiGraph, target: str, depth: int, dedupe: bool,
+                 matches: Optional[set[str]] = None) -> None:
+    deps = transitive_deps(g, target)
+    summary = f"\n[bold]{len(deps)}[/] transitive dependencies"
+    if matches is not None:
+        keep = relevant_nodes(g, LINK_RELATIONS, matches)
+        if target not in keep:
+            console.print(f"[yellow]Target '{escape(target)}' has no dependency matching --dep.[/]")
+            return
+        console.print(dep_tree(g, target, LINK_RELATIONS, depth, dedupe, keep, matches))
+        summary += f", [bold]{len(deps & matches)}[/] matching --dep"
+    else:
+        console.print(dep_tree(g, target, LINK_RELATIONS, depth, dedupe))
+    console.print(summary + ".")
 
 
-def print_diagnostics(an: Analyzer) -> None:
+def print_files(g: nx.DiGraph, top: str, depth: int, dedupe: bool,
+                matches: Optional[set[str]] = None) -> None:
+    keep = relevant_nodes(g, FILE_RELATIONS, matches) if matches is not None else None
+    if keep is not None and top not in keep:
+        console.print("[yellow]No file defines or declares a dependency matching --dep.[/]")
+        return
+    console.print(dep_tree(g, top, FILE_RELATIONS, depth, dedupe, keep, matches or frozenset()))
+
+
+def print_diagnostics(an: Analyzer, matches: Optional[set[str]] = None) -> None:
+    """Cycles, unresolved names and warnings; `matches` limits the first two."""
     g = an.g
     cycles = find_cycles(g)
+    if matches is not None:
+        keep = relevant_nodes(g, LINK_RELATIONS, matches)
+        cycles = [c for c in cycles if c[0] in keep]  # a cycle is relevant as a whole
     if cycles:
         console.print("[bold red]Cyclic dependencies:[/]")
         for c in cycles:
             console.print("  " + escape(" → ".join(c + [c[0]])))
-    unknown = sorted(n for n, k in g.nodes(data="kind") if k == Kind.UNKNOWN)
+    unknown = sorted(n for n, k in g.nodes(data="kind")
+                     if k == Kind.UNKNOWN and (matches is None or n in matches))
     if unknown:
         console.print(f"[yellow]Unresolved (system libraries etc.):[/] {escape(', '.join(unknown))}")
     for w in an.warnings:
@@ -666,6 +750,10 @@ def main(
     depth: Annotated[int, typer.Option("--depth", "-d", min=1, help="Maximum tree depth")] = 99,
     full: Annotated[bool, typer.Option(
         "--full", help="Repeat subtrees that were already shown")] = False,
+    dep: Annotated[Optional[List[str]], typer.Option(
+        "--dep", metavar="PATTERN",
+        help="Only show subtrees leading to a dependency matching PATTERN "
+             "(case-insensitive substring, or glob with * ? []). Repeatable.")] = None,
     module_path: Annotated[Optional[List[Path]], typer.Option(
         "--module-path", "-m", help="Additional CMAKE_MODULE_PATH directories")] = None,
     dot: Annotated[Optional[Path], typer.Option(
@@ -682,17 +770,24 @@ def main(
     g = an.g
     dedupe = not full
 
+    matches: Optional[set[str]] = None
+    if dep:
+        matches = match_nodes(g, dep)
+        if not matches:
+            console.print(f"[red]No dependency matches --dep {escape(', '.join(dep))}.[/]")
+            raise typer.Exit(1)
+
     if files:
-        console.print(dep_tree(g, an._rel(top.resolve()), FILE_RELATIONS, depth, dedupe))
+        print_files(g, an._rel(top.resolve()), depth, dedupe, matches)
     elif target:
         if target not in g:
             console.print(f"[red]Target '{escape(target)}' not found.[/]")
             raise typer.Exit(1)
-        print_target(g, target, depth, dedupe)
+        print_target(g, target, depth, dedupe, matches)
     else:
-        print_overview(g, depth, dedupe)
+        print_overview(g, depth, dedupe, matches)
 
-    print_diagnostics(an)
+    print_diagnostics(an, matches)
 
     if json_out:
         export_json(g, json_out)

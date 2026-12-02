@@ -150,6 +150,7 @@ Without installing, use `uv run cmake_deps.py` instead of `cmake-deps`.
 | `--files` | | Show the file hierarchy (`add_subdirectory`/`include`) together with the targets and packages each file defines or declares |
 | `--depth N` | `-d` | Maximum tree depth (default: 99) |
 | `--full` | | Repeat subtrees that were already shown (see below) |
+| `--dep PATTERN` | | Only show subtrees that lead to a dependency matching `PATTERN`; can be given multiple times (see [Filtering by dependency](#filtering-by-dependency)) |
 | `--module-path DIR` | `-m` | Additional directory for `include()` modules; can be given multiple times |
 | `--json FILE` | | Export the complete graph as JSON |
 | `--dot FILE` | | Export the complete graph as Graphviz DOT |
@@ -173,6 +174,12 @@ File structure of the project, limited to 3 levels:
 
 ```bash
 cmake-deps ~/src/myproject --files -d 3
+```
+
+Only the targets that (transitively) depend on zlib or Qt:
+
+```bash
+cmake-deps ~/src/myproject --dep zlib --dep Qt
 ```
 
 Export the graph and render it as SVG:
@@ -200,7 +207,22 @@ All modes then print:
 
 ### Repeated subtrees
 
-A dependency that several targets share is expanded only the first time it appears in a tree. Later occurrences are marked `… (shown above)`. This keeps the output small for large projects, where a fully expanded tree can grow exponentially. Use `--full` to expand every occurrence.
+A dependency that several targets share is expanded only the first time it appears in the output, also across the trees of different root targets. Later occurrences are marked `… (shown above)`. This keeps the output small for large projects, where a fully expanded tree can grow exponentially. Use `--full` to expand every occurrence.
+
+### Filtering by dependency
+
+In large projects even `--depth 1` can produce hundreds of lines. `--dep PATTERN` restricts the output to what matters for specific dependencies:
+
+- **Matching:** a pattern matches every target, package or unresolved name (not file paths) that contains it, ignoring case. `--dep zlib` matches `ZLIB` and `ZLIB::ZLIB`; `--dep Qt` matches `Qt6`, `Qt6::Core`, but also e.g. `QtKeychain` or `myqtwidgets`. For exact control, use a glob with `*`, `?` or `[…]`, which must match the whole name (again ignoring case): `--dep 'Qt6::*'`. Quote globs so the shell does not expand them.
+- **Several patterns** are combined with OR: `--dep zlib --dep Qt` shows everything that leads to zlib *or* Qt.
+- **Trees** keep only the branches that lead to a match; matches are highlighted in reverse video. Below a match, the tree only continues if it leads to another match.
+- **Default mode** shows only the root targets that lead to a match, and the package table only lists matching packages.
+- **`--target`** shows the filtered tree of that target and how many of its transitive dependencies match.
+- **`--files`** shows only the files that define or declare a match, plus the files that include them.
+- **Diagnostics:** only cycles on a path to a match and only matching unresolved names are listed. Warnings are always shown.
+- If no name matches any pattern, the tool reports this and exits with status 1.
+
+`--dep` only changes the terminal output; `--json` and `--dot` still export the complete graph.
 
 ### Colors
 
@@ -243,8 +265,8 @@ Undefined names with a namespace (`Foo::Bar`) are classified as `package` at the
 | **`Scope`** | Variable scope with `${VAR}` expansion and a link to its parent for `PARENT_SCOPE`. `add_subdirectory()` creates a child scope; `include()` shares the caller's scope (as CMake does). |
 | **`Context`** | State passed to each command handler: scope, current file, `CMAKE_CURRENT_SOURCE_DIR` and line number. |
 | **`Analyzer`** | Walks the files recursively and calls the matching handler `_cmd_<name>(args, ctx)` for each command. Supporting a new command means adding another `_cmd_…` method. |
-| **Graph queries** | `link_subgraph`, `transitive_deps`, `root_targets`, `find_cycles`, `declared_packages` |
-| **Output** | `dep_tree` (rich tree with cycle marker `⟲`), `print_overview`, `print_target`, `print_diagnostics`, `export_json`, `export_dot` |
+| **Graph queries** | `relation_subgraph`, `link_subgraph`, `transitive_deps`, `root_targets`, `find_cycles`, `declared_packages`, plus `match_nodes` and `relevant_nodes` for `--dep` |
+| **Output** | `dep_tree` (rich tree with cycle marker `⟲`), `print_overview`, `print_target`, `print_files`, `print_diagnostics`, `export_json`, `export_dot` |
 | **CLI** (`main`) | `typer` command that selects the mode and triggers the exports |
 
 ## Limitations
