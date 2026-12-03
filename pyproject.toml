@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cmake-deps"
-version = "0.1.0"
+version = "0.2.0"
 description = "Recursively determine the dependencies of a CMake project via static analysis."
 readme = "README.md"
 requires-python = ">=3.9,<3.15"  # cmakelang 0.6.13 breaks on 3.15 (re.Scanner)
