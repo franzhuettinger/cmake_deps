@@ -144,3 +144,7 @@ The project has two source files:
 
 - `cmake_deps.py` contains the parser, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

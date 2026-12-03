@@ -1,11 +1,12 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cmake-deps"
 version = "0.2.0"
 description = "Recursively determine the dependencies of a CMake project via static analysis."
+authors = [{ name = "Franz Hüttinger", email = "dev-huettinger@protonmail.com" }]
 readme = "README.md"
 requires-python = ">=3.9,<3.15"  # cmakelang 0.6.13 breaks on 3.15 (re.Scanner)
 dependencies = [
@@ -21,6 +22,11 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Software Development :: Build Tools",
 ]
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.urls]
+Homepage = "https://github.com/franzhuettinger/cmake_deps"
 
 [project.scripts]
 cmake-deps = "cmake_deps:app"
