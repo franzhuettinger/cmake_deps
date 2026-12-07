@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.9,<3.15"
-# dependencies = ["cmakelang", "networkx", "rich", "typer", "pydot"]
+# dependencies = ["cmakelang", "networkx", "rich", "typer"]
 # ///
 """
 cmake_deps.py - Recursively determine the dependencies of a CMake project.
@@ -30,6 +30,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -726,17 +727,27 @@ def export_json(g: nx.DiGraph, path: Path) -> None:
     path.write_text(json.dumps(data, indent=2))
 
 
+def _dot_quote(value: object) -> str:
+    """A DOT double-quoted string (IDs like Qt6::Core need quoting)."""
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _dot_attrs(attrs: dict) -> str:
+    return ", ".join(f"{k}={_dot_quote(v)}" for k, v in attrs.items() if v not in (None, ""))
+
+
 def export_dot(g: nx.DiGraph, path: Path) -> None:
-    out = _plain_graph(g)
-    for n, d in out.nodes(data=True):
-        kind = Kind(d["kind"])
-        d.update(style="filled", fillcolor=_DOT_COLORS[kind],
-                 shape="note" if kind is Kind.FILE else "box")
-    for _, _, d in out.edges(data=True):
-        d["label"] = d.get("relation", "")
-    # DOT parsers choke on colons in node IDs (Qt6::Core) → quote all IDs
-    out = nx.relabel_nodes(out, {n: f'"{n}"' for n in out.nodes})
-    nx.drawing.nx_pydot.write_dot(out, path)
+    lines = ["digraph cmake_deps {", "  node [style=filled];"]
+    for n, d in sorted(g.nodes(data=True)):
+        kind = d["kind"]
+        attrs = {**d, "kind": kind.value, "fillcolor": _DOT_COLORS[kind],
+                 "shape": "note" if kind is Kind.FILE else "box"}
+        lines.append(f"  {_dot_quote(n)} [{_dot_attrs(attrs)}];")
+    for u, v, d in sorted(g.edges(data=True), key=lambda e: (e[0], e[1])):
+        attrs = {**d, "label": d.get("relation", "")}
+        lines.append(f"  {_dot_quote(u)} -> {_dot_quote(v)} [{_dot_attrs(attrs)}];")
+    lines.append("}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]] = None) -> None:
@@ -838,6 +849,16 @@ def main(
     if dot:
         export_dot(g, dot)
         console.print(f"DOT → {dot}  (render: dot -Tsvg {dot} -o deps.svg)")
+
+
+if sys.version_info < (3, 10):  # pragma: no cover - exercised by the 3.9 CI job
+    # With `from __future__ import annotations`, typer only sees strings on
+    # Python 3.9 and silently drops the Annotated metadata (short flags, help
+    # texts). Resolve the annotations eagerly so the CLI behaves the same.
+    main.__annotations__ = {
+        name: eval(hint, globals()) if isinstance(hint, str) else hint  # noqa: S307
+        for name, hint in main.__annotations__.items()
+    }
 
 
 if __name__ == "__main__":

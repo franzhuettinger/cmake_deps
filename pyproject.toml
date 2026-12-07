@@ -14,7 +14,6 @@ dependencies = [
     "networkx",
     "rich",
     "typer",
-    "pydot",
 ]
 keywords = ["cmake", "dependencies", "build", "graph"]
 classifiers = [
@@ -33,3 +32,9 @@ cmake-deps = "cmake_deps:app"
 
 [tool.setuptools]
 py-modules = ["cmake_deps", "cmake_deps_html"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

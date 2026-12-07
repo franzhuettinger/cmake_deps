@@ -1,5 +1,7 @@
 # cmake-deps
 
+[![Tests](https://github.com/franzhuettinger/cmake_deps/actions/workflows/tests.yml/badge.svg)](https://github.com/franzhuettinger/cmake_deps/actions/workflows/tests.yml)
+
 Show the dependencies of a CMake project as a tree: targets, link relationships, external packages and included files.
 
 `cmake-deps` reads the `CMakeLists.txt` files directly (static analysis). You don't need a configure run, a build directory or a working toolchain, so it also works on projects you cannot build locally.
@@ -140,10 +142,14 @@ uv venv -p 3.13 && source .venv/bin/activate && uv pip install -e .
 
 Without installing anything, `uv run cmake_deps.py SOURCE_DIR` runs the script directly. Its dependencies are declared inline (PEP 723).
 
+Run the tests with `uv run pytest`. They build small CMake projects in temporary directories, so no CMake installation is needed. GitHub Actions runs them on Linux and macOS for every supported Python version.
+
 The project has two source files:
 
 - `cmake_deps.py` contains the parser, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.
+
+Tests live in `tests/`. A new command handler should come with a test in `tests/test_analyzer.py`.
 
 ## License
 
