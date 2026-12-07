@@ -11,11 +11,16 @@ from cmake_deps import app
 
 runner = CliRunner()
 
+# typer forces colored help output when GITHUB_ACTIONS, FORCE_COLOR or
+# PY_COLORS is set, so strip ANSI escape codes before asserting on text.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
 
 def run(*args, exit_code=0):
     result = runner.invoke(app, [str(a) for a in args])
-    assert result.exit_code == exit_code, result.output
-    return result.output
+    output = _ANSI_RE.sub("", result.output)
+    assert result.exit_code == exit_code, output
+    return output
 
 
 def test_overview(sample_dir):
