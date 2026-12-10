@@ -8,9 +8,8 @@ version = "0.2.1"
 description = "Recursively determine the dependencies of a CMake project via static analysis."
 authors = [{ name = "Franz Hüttinger", email = "dev-huettinger@protonmail.com" }]
 readme = "README.md"
-requires-python = ">=3.9,<3.15"  # cmakelang 0.6.13 breaks on 3.15 (re.Scanner)
+requires-python = ">=3.9"
 dependencies = [
-    "cmakelang",
     "networkx",
     "rich",
     "typer",

@@ -1,0 +1,6 @@
+if((WIN32 OR APPLE) AND NOT (MINGW))
+  set(X 1)
+endif()
+string(REGEX MATCH "^([0-9]+)" OUT "${IN}")
+foreach(item IN ITEMS a b)
+endforeach()

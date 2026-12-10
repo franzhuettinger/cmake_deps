@@ -1,0 +1,7 @@
+target_link_libraries(app PRIVATE $<$<CONFIG:Debug>:dbg_lib> ${LIBS} ${PREFIX}_${SUFFIX})
+target_compile_options(app PRIVATE -Wall -Wl,--as-needed)
+add_definitions(-DNAME="My App" -DPATH=a\ b)
+set(SINGLE 'two words')
+set(ESC a\;b c\"d e\\f)
+set(PATHS /usr/lib C:/Program\ Files/x item[1])
+set(LIST a;b;c)
