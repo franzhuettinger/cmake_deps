@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.9,<3.15"
-# dependencies = ["cmakelang", "networkx", "rich", "typer"]
+# requires-python = ">=3.9"
+# dependencies = ["networkx", "rich", "typer"]
 # ///
 """
 cmake_deps.py - Recursively determine the dependencies of a CMake project.
@@ -18,7 +18,6 @@ Note: all if()/else() branches are evaluated (over-approximation), and
 variables are only resolved from plain set() / list(APPEND|PREPEND) calls.
 
 Libraries:
-  cmakelang  - lexer/parser for the CMake language
   networkx   - graph, transitivity, cycles, JSON/DOT export
   rich       - tree/table output
   typer      - CLI
@@ -35,13 +34,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, Tuple
 
 import networkx as nx
 import typer
-from cmakelang import lex, parse
-from cmakelang.lex import TokenType
-from cmakelang.parse.common import NodeType, TreeNode
 from networkx.readwrite import json_graph
 from rich.console import Console
 from rich.markup import escape
@@ -61,8 +57,6 @@ app = typer.Typer(add_completion=False, help=__doc__.strip().split("\n\n")[0])
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
-_SKIP_TOKENS = {TokenType.WHITESPACE, TokenType.NEWLINE, TokenType.COMMENT,
-                TokenType.BRACKET_COMMENT}
 _VAR_RE = re.compile(r"\$\{([A-Za-z0-9_.+-]+)\}")
 _GLOB_CHARS = frozenset("*?[")
 
@@ -103,8 +97,12 @@ FILE_RELATIONS = frozenset({"add_subdirectory", "include", "defines"}) | PACKAGE
 
 
 # --------------------------------------------------------------------------- #
-# CMake parsing via cmakelang
+# CMake parsing
 # --------------------------------------------------------------------------- #
+# A small tokenizer for the CMake language as described in cmake-language(7):
+# command invocations with bracket, quoted and unquoted arguments, plus line
+# and bracket comments. Control flow needs no special treatment, because
+# if()/foreach()/while() are ordinary commands and all branches are analyzed.
 @dataclass(frozen=True)
 class Command:
     name: str
@@ -113,50 +111,181 @@ class Command:
     line: int
 
 
-def _leaf_tokens(node) -> Iterator:
-    """All leaf tokens of a subtree (cmakelang yields tokens or TreeNodes)."""
-    for child in node.children:
-        if isinstance(child, TreeNode):
-            yield from _leaf_tokens(child)
+class CMakeSyntaxError(ValueError):
+    """Invalid CMake syntax; `line` is where the offending construct starts."""
+
+    def __init__(self, message: str, line: int):
+        super().__init__(f"line {line}: {message}")
+        self.line = line
+
+
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BRACKET_OPEN_RE = re.compile(r"\[(=*)\[")
+_SPACE = frozenset(" \t")
+_WHITESPACE = frozenset(" \t\r\n")
+# Characters that end an unquoted argument (a '"' inside one is legacy syntax).
+_UNQUOTED_END = frozenset(" \t\r\n()#")
+# Decoded escape sequences; "\;" stays escaped so it is no list separator.
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", ";": "\\;"}
+# function()/macro() bodies are definitions, not invocations.
+_DEFINITION_END = {"function": "endfunction", "macro": "endmacro"}
+
+
+class _Tokenizer:
+    def __init__(self, text: str):
+        self.text = text
+        self.pos = 0
+        self.line = 1
+
+    def _peek(self) -> str:
+        return self.text[self.pos:self.pos + 1]
+
+    def _take(self, end: int) -> str:
+        """Consume text up to `end`, keeping the line counter in sync."""
+        chunk = self.text[self.pos:end]
+        self.line += chunk.count("\n")
+        self.pos = end
+        return chunk
+
+    def _bracket(self, what: str) -> Optional[str]:
+        """Content of a [=[ ... ]=] bracket at the current position, or None."""
+        m = _BRACKET_OPEN_RE.match(self.text, self.pos)
+        if not m:
+            return None
+        close = f"]{m.group(1)}]"
+        end = self.text.find(close, m.end())
+        if end < 0:
+            raise CMakeSyntaxError(f"unterminated bracket {what}", self.line)
+        self._take(m.end())
+        content = self._take(end)
+        self._take(end + len(close))
+        # A newline directly after the opening bracket is not part of the content.
+        for newline in ("\r\n", "\n"):
+            if content.startswith(newline):
+                return content[len(newline):]
+        return content
+
+    def _skip_comment(self) -> None:
+        """Skip a '#' line comment or a '#[[ ... ]]' bracket comment."""
+        self.pos += 1
+        if self._bracket("comment") is None:
+            end = self.text.find("\n", self.pos)
+            self.pos = len(self.text) if end < 0 else end
+
+    def _escape(self) -> str:
+        """Decode the escape sequence that starts with the backslash at pos."""
+        ch = self.text[self.pos + 1:self.pos + 2]
+        if not ch:
+            raise CMakeSyntaxError("backslash at end of input", self.line)
+        self._take(self.pos + 2)
+        return _ESCAPES.get(ch, ch)
+
+    def _quoted(self) -> str:
+        """A "quoted argument" starting at pos, with escapes decoded."""
+        start_line = self.line
+        self.pos += 1
+        out: List[str] = []
+        while True:
+            ch = self._peek()
+            if not ch:
+                raise CMakeSyntaxError("unterminated quoted argument", start_line)
+            if ch == '"':
+                self.pos += 1
+                return "".join(out)
+            if ch == "\\":
+                rest = self.text[self.pos + 1:self.pos + 3]
+                if rest.startswith("\n") or rest == "\r\n":  # line continuation
+                    self._take(self.pos + 1 + (2 if rest == "\r\n" else 1))
+                else:
+                    out.append(self._escape())
+            else:
+                out.append(ch)
+                self._take(self.pos + 1)
+
+    def _unquoted(self) -> str:
+        out: List[str] = []
+        while (ch := self._peek()) and ch not in _UNQUOTED_END:
+            if ch == "\\":
+                out.append(self._escape())
+            elif ch == '"':
+                # Legacy form such as -DNAME="My App": the quotes stay in the value.
+                start = self.pos
+                self._quoted()
+                out.append(self.text[start:self.pos])
+            else:
+                out.append(ch)
+                self.pos += 1
+        return "".join(out)
+
+    def _arguments(self, start_line: int) -> List[str]:
+        """Arguments after the opening '(' up to the matching ')'."""
+        args: List[str] = []
+        depth = 0
+        while True:
+            ch = self._peek()
+            if not ch:
+                raise CMakeSyntaxError("missing ')'", start_line)
+            if ch in _WHITESPACE:
+                self._take(self.pos + 1)
+            elif ch == "#":
+                self._skip_comment()
+            elif ch == "(":
+                depth += 1
+                args.append("(")
+                self.pos += 1
+            elif ch == ")":
+                self.pos += 1
+                if depth == 0:
+                    return args
+                depth -= 1
+                args.append(")")
+            elif ch == '"':
+                args.append(self._quoted())
+            elif ch == "[" and (content := self._bracket("argument")) is not None:
+                args.append(content)
+            else:
+                args.append(self._unquoted())
+
+    def commands(self) -> Iterator[Tuple[str, List[str], int]]:
+        """(lowercased name, arguments, line) of every command invocation."""
+        while ch := self._peek():
+            if ch in _WHITESPACE:
+                self._take(self.pos + 1)
+            elif ch == "#":
+                self._skip_comment()
+            else:
+                m = _IDENTIFIER_RE.match(self.text, self.pos)
+                if not m:
+                    raise CMakeSyntaxError(f"unexpected character {ch!r}", self.line)
+                line = self.line
+                self.pos = m.end()
+                while self._peek() and self._peek() in _SPACE:
+                    self.pos += 1
+                if self._peek() != "(":
+                    raise CMakeSyntaxError(f"expected '(' after {m.group(0)!r}", line)
+                self.pos += 1
+                yield m.group(0).lower(), self._arguments(line), line
+
+
+def parse_commands(text: str, file: Path = Path("<string>")) -> Iterator[Command]:
+    """Commands of CMake source `text`; function()/macro() bodies are skipped.
+
+    Raises CMakeSyntaxError for invalid syntax.
+    """
+    open_blocks: List[str] = []  # expected end commands of nested definitions
+    for name, args, line in _Tokenizer(text).commands():
+        if name in _DEFINITION_END:
+            open_blocks.append(_DEFINITION_END[name])
+        elif open_blocks:
+            if name == open_blocks[-1]:
+                open_blocks.pop()
         else:
-            yield child
-
-
-def _unquote(tok) -> str:
-    s = tok.spelling
-    if tok.type == TokenType.QUOTED_LITERAL:
-        return s[1:-1]
-    if tok.type == TokenType.BRACKET_ARGUMENT:
-        return re.sub(r"^\[=*\[|\]=*\]$", "", s)
-    return s
+            yield Command(name, args, file, line)
 
 
 def iter_commands(path: Path) -> Iterator[Command]:
-    """Yield all commands of a CMake file; function()/macro() bodies are skipped."""
-    tokens = lex.tokenize(path.read_text(encoding="utf-8", errors="replace"))
-    tree = parse.parse(tokens, parse.ParseContext())
-
-    def walk(node):
-        for child in node.children:
-            if not isinstance(child, TreeNode):
-                continue
-            if child.node_type == NodeType.STATEMENT:
-                fun = next(c for c in child.children
-                           if isinstance(c, TreeNode) and c.node_type == NodeType.FUNNAME)
-                args = [_unquote(t) for c in child.children
-                        if isinstance(c, TreeNode) and c.node_type == NodeType.ARGGROUP
-                        for t in _leaf_tokens(c) if t.type not in _SKIP_TOKENS]
-                name_tok = fun.children[0]
-                yield Command(name_tok.spelling.lower(), args, path, name_tok.begin.line)
-            elif child.node_type == NodeType.FLOW_CONTROL:
-                first = next(_leaf_tokens(child))
-                if first.spelling.lower() in ("function", "macro"):
-                    continue  # a definition, not an invocation
-                yield from walk(child)
-            else:
-                yield from walk(child)
-
-    yield from walk(tree)
+    """Commands of a CMake file; see parse_commands()."""
+    return parse_commands(path.read_text(encoding="utf-8", errors="replace"), path)
 
 
 def _keyword_value(args: list[str], keyword: str) -> str:
@@ -264,8 +393,11 @@ class Analyzer:
 
         try:
             commands = list(iter_commands(file))
-        except Exception as e:  # noqa: BLE001 - any parser failure becomes a warning
+        except CMakeSyntaxError as e:
             self.warnings.append(f"{fid}: parse error: {e}")
+            return
+        except OSError as e:
+            self.warnings.append(f"{fid}: cannot read: {e.strerror or e}")
             return
 
         # CMAKE_CURRENT_LIST_* point to the file being processed and are

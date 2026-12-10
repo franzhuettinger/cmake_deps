@@ -1,6 +1,8 @@
 """Analyzer: how CMake commands end up as nodes and edges in the graph."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from cmake_deps import Analyzer, Kind
@@ -321,18 +323,31 @@ def test_parse_error_becomes_warning_and_analysis_continues(analyze):
         "broken/CMakeLists.txt": "add_library(x STATIC a.cpp",  # missing ')'
     })
     assert "ok" in an.g
-    assert len(an.warnings) == 1
-    assert an.warnings[0].startswith("broken/CMakeLists.txt: parse error")
+    assert an.warnings == ["broken/CMakeLists.txt: parse error: line 1: missing ')'"]
 
 
-# set(), FetchContent_Declare() and ExternalProject_Add() without arguments are
-# rejected by the cmakelang parser itself, so they cannot reach the handlers.
 @pytest.mark.parametrize("command", [
-    "unset()", "list(APPEND)", "project()", "add_subdirectory()", "include()",
+    "set()", "unset()", "list(APPEND)", "project()", "add_subdirectory()", "include()",
     "add_library()", "add_executable()", "target_link_libraries(a)", "add_dependencies(a)",
-    "find_package()", "pkg_check_modules()", "CPMAddPackage()",
+    "find_package()", "pkg_check_modules()", "FetchContent_Declare()",
+    "ExternalProject_Add()", "CPMAddPackage()",
 ])
 def test_commands_without_arguments_are_ignored(analyze, command):
     an = analyze({"CMakeLists.txt": command})
     assert list(an.g.nodes) == ["CMakeLists.txt"]
     assert an.warnings == []
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="needs file permissions that root ignores")
+def test_unreadable_file_becomes_warning(project):
+    root = project({"CMakeLists.txt": "add_subdirectory(locked)\nadd_library(ok STATIC a.cpp)",
+                    "locked/CMakeLists.txt": "add_library(hidden STATIC a.cpp)"})
+    locked = root / "locked" / "CMakeLists.txt"
+    locked.chmod(0)
+    try:
+        an = Analyzer(root).run()
+    finally:
+        locked.chmod(0o644)
+    assert "ok" in an.g and "hidden" not in an.g
+    assert an.warnings == ["locked/CMakeLists.txt: cannot read: Permission denied"]

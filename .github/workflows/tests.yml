@@ -18,14 +18,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         # macOS runners are scarce (jobs got cancelled waiting for one),
-        # so test only the oldest and newest supported Python there.
+        # so test only the newest supported Python there.
         include:
           - os: macos-latest
-            python: "3.9"
-          - os: macos-latest
-            python: "3.14"
+            python: "3.15"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2  # setup-uv publishes no floating major tag
@@ -34,12 +32,12 @@ jobs:
       - name: Run tests with coverage
         run: uv run --locked pytest -v --cov --cov-report=term
       - name: Publish coverage report
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
         run: |
           uv run --locked coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
           uv run --locked coverage html
       - name: Upload HTML coverage report
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
         uses: actions/upload-artifact@v7
         with:
           name: coverage-html

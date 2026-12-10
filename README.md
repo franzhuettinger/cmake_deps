@@ -31,7 +31,7 @@ Targets (roots = not linked by any other target)
 
 ## Installation
 
-Requires Python 3.9 – 3.14. Python 3.15 is not supported yet because the `cmakelang` parser fails on it.
+Requires Python 3.9 or newer.
 
 The recommended way is [uv](https://docs.astral.sh/uv/). It installs `cmake-deps` as a global command in its own environment and picks a compatible Python automatically:
 
@@ -44,7 +44,7 @@ If your shell cannot find `cmake-deps` afterwards, run `uv tool update-shell` on
 Alternatively, use pip inside a virtual environment. Homebrew's Python on macOS does not allow installing into the system interpreter.
 
 ```bash
-python3.13 -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 ```
 
 ```bash
@@ -142,13 +142,13 @@ uv venv -p 3.13 && source .venv/bin/activate && uv pip install -e .
 
 Without installing anything, `uv run cmake_deps.py SOURCE_DIR` runs the script directly. Its dependencies are declared inline (PEP 723).
 
-Run the tests with `uv run pytest`. They build small CMake projects in temporary directories, so no CMake installation is needed. GitHub Actions runs them on Linux and macOS for every supported Python version.
+Run the tests with `uv run pytest`. No CMake installation is needed: the tests use small CMake files in `tests/fixtures/` (one per syntax area, plus a sample project) and build further ones in temporary directories. GitHub Actions runs them on Linux and macOS for every supported Python version.
 
 To measure test coverage, run `uv run pytest --cov`. Add `--cov-report=html` for a browsable report in `htmlcov/`. Each CI run shows the coverage table in its summary and attaches the HTML report as the `coverage-html` artifact.
 
 The project has two source files:
 
-- `cmake_deps.py` contains the parser, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
+- `cmake_deps.py` contains a small CMake tokenizer, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.
 
 Tests live in `tests/`. A new command handler should come with a test in `tests/test_analyzer.py`.
