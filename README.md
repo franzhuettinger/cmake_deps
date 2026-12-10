@@ -144,6 +144,8 @@ Without installing anything, `uv run cmake_deps.py SOURCE_DIR` runs the script d
 
 Run the tests with `uv run pytest`. They build small CMake projects in temporary directories, so no CMake installation is needed. GitHub Actions runs them on Linux and macOS for every supported Python version.
 
+To measure test coverage, run `uv run pytest --cov`. Add `--cov-report=html` for a browsable report in `htmlcov/`. Each CI run shows the coverage table in its summary and attaches the HTML report as the `coverage-html` artifact.
+
 The project has two source files:
 
 - `cmake_deps.py` contains the parser, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.

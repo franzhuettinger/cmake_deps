@@ -31,7 +31,18 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2  # setup-uv publishes no floating major tag
         with:
           python-version: ${{ matrix.python }}
-      - name: Run tests
-        run: uv run --locked pytest -v
+      - name: Run tests with coverage
+        run: uv run --locked pytest -v --cov --cov-report=term
+      - name: Publish coverage report
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: |
+          uv run --locked coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+          uv run --locked coverage html
+      - name: Upload HTML coverage report
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-html
+          path: htmlcov/
       - name: Smoke-test the installed command
         run: uv run --locked cmake-deps --help

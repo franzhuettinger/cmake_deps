@@ -4,3 +4,7 @@ build/
 dist/
 *.egg-info/
 .venv/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml

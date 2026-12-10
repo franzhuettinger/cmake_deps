@@ -164,3 +164,27 @@ def test_dot_export_escapes_quotes(project, tmp_path):
     path = tmp_path / "deps.dot"
     run(root, "-q", "--dot", path)
     assert r'"say\"hi" [' in path.read_text()
+
+
+def test_target_with_dep_filter(sample_dir):
+    out = run(sample_dir, "-t", "app", "--dep", "zlib")
+    assert "ZLIB::ZLIB" in out
+    assert "Qt6::Widgets" not in out  # does not lead to zlib
+    assert re.search(r"transitive dependencies,\s+1\s+matching --dep", out)
+
+
+def test_target_without_matching_dependency(sample_dir):
+    out = run(sample_dir, "-t", "core", "--dep", "Widgets")
+    assert "has no dependency matching --dep" in out
+
+
+def test_files_with_dep_that_no_file_declares(sample_dir):
+    # The system library 'm' is only linked, never declared by a file.
+    # The glob '[m]' matches exactly 'm' (a plain 'm' would match Sample::core).
+    out = run(sample_dir, "--files", "--dep", "[m]")
+    assert "No file defines or declares a dependency matching --dep" in out
+
+
+def test_warnings_are_printed(project):
+    root = project({"CMakeLists.txt": "add_subdirectory(missing)"})
+    assert "⚠ CMakeLists.txt:1: add_subdirectory(missing) not found" in run(root)

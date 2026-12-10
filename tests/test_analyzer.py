@@ -295,3 +295,44 @@ def test_missing_files_produce_warnings(analyze):
 def test_every_node_has_a_kind(sample_dir):
     an = Analyzer(sample_dir).run()
     assert all(isinstance(d.get("kind"), Kind) for _, d in an.g.nodes(data=True))
+
+
+def test_list_prepend(analyze):
+    an = analyze({"CMakeLists.txt": """
+        set(LIBS b)
+        list(PREPEND LIBS a)
+        list(REMOVE_ITEM LIBS b)
+        add_library(${LIBS} STATIC x.cpp)
+    """})
+    assert "a;b" in an.g  # only APPEND/PREPEND are evaluated
+
+
+def test_find_package_names_after_ending_keyword_are_not_components(analyze):
+    an = analyze({"CMakeLists.txt": "find_package(Foo CONFIG Bar)"})
+    assert list(an.g.successors("Foo")) == []
+
+
+def test_parse_error_becomes_warning_and_analysis_continues(analyze):
+    an = analyze({
+        "CMakeLists.txt": """
+            add_subdirectory(broken)
+            add_library(ok STATIC a.cpp)
+        """,
+        "broken/CMakeLists.txt": "add_library(x STATIC a.cpp",  # missing ')'
+    })
+    assert "ok" in an.g
+    assert len(an.warnings) == 1
+    assert an.warnings[0].startswith("broken/CMakeLists.txt: parse error")
+
+
+# set(), FetchContent_Declare() and ExternalProject_Add() without arguments are
+# rejected by the cmakelang parser itself, so they cannot reach the handlers.
+@pytest.mark.parametrize("command", [
+    "unset()", "list(APPEND)", "project()", "add_subdirectory()", "include()",
+    "add_library()", "add_executable()", "target_link_libraries(a)", "add_dependencies(a)",
+    "find_package()", "pkg_check_modules()", "CPMAddPackage()",
+])
+def test_commands_without_arguments_are_ignored(analyze, command):
+    an = analyze({"CMakeLists.txt": command})
+    assert list(an.g.nodes) == ["CMakeLists.txt"]
+    assert an.warnings == []
