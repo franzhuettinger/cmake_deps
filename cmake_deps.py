@@ -48,6 +48,7 @@ from rich.tree import Tree
 from cmake_deps_build import Build, BuildError, load_build
 from cmake_deps_conditions import (ConditionStack, Terms, expand_genex, join_terms, merge_terms,
                                    split_items)
+from cmake_deps_findings import Report, analyze_includes
 from cmake_deps_html import render_html
 from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, LIST_ATTRIBUTES, SCHEMA_VERSION,
                               DefineEntry, Evidence, Kind, PathEntry, activity_text, add_evidence,
@@ -80,6 +81,9 @@ _TLL_VISIBILITY = {
 # target_link_libraries(): keywords that restrict the next item to configurations
 _TLL_CONFIG_KEYWORDS: dict[str, Terms] = {
     "debug": ("CONFIG:Debug",), "optimized": ("NOT CONFIG:Debug",), "general": ()}
+
+# Evidence shown per finding in the terminal
+_MAX_EVIDENCE = 3
 
 # A file is analyzed again for every other directory or condition it is
 # included from. The limit keeps nested conditional includes from exploding.
@@ -353,9 +357,13 @@ class Scope:
     # Variable -> list item -> conditions under which the item was added.
     # Items that are always present are missing.
     conditions: dict[str, ItemConditions] = field(default_factory=dict)
+    # include_directories() of this directory and the targets it applies to
+    include_dirs: list[PathEntry] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
 
     def child(self) -> Scope:
-        return Scope(dict(self.vars), parent=self, conditions=dict(self.conditions))
+        return Scope(dict(self.vars), parent=self, conditions=dict(self.conditions),
+                     include_dirs=list(self.include_dirs))
 
     def set(self, name: str, value: Optional[str], parent_scope: bool = False,
             conditions: Optional[ItemConditions] = None) -> None:
@@ -491,9 +499,8 @@ class Analyzer:
             for value, terms in expanded:
                 yield value, merge_terms(alternative, terms), not _VAR_RE.search(value)
 
-    def _add_paths(self, target: str, attribute: str, items: Iterable[str], ctx: Context,
-                   visibility: str, file_set: str = "", front: bool = False) -> None:
-        """Add source files or include directories to a target node."""
+    def _path_entries(self, items: Iterable[str], ctx: Context, visibility: str,
+                      file_set: str = "") -> list[PathEntry]:
         new = []
         for item in items:
             for value, terms, resolved in self._resolve(item, ctx):
@@ -503,10 +510,20 @@ class Analyzer:
                     if resolved else value
                 new += [PathEntry(path, visibility, ctx.file_id, ctx.line, file_set=file_set,
                                   resolved=resolved, **when) for when in ctx.applies(terms)]
+        return new
+
+    def _add_entries(self, target: str, attribute: str, new: Iterable[PathEntry],
+                     front: bool = False) -> None:
         entries = self.g.nodes[target].setdefault(attribute, [])
         new = [e for e in dict.fromkeys(new) if e not in entries]
         at = 0 if front else len(entries)
         entries[at:at] = new
+
+    def _add_paths(self, target: str, attribute: str, items: Iterable[str], ctx: Context,
+                   visibility: str, file_set: str = "", front: bool = False) -> None:
+        """Add source files or include directories to a target node."""
+        self._add_entries(target, attribute, self._path_entries(items, ctx, visibility, file_set),
+                          front)
 
     def _rel(self, p: Path) -> str:
         """Node ID of a file; spellings that differ only in case share one ID on Windows."""
@@ -818,6 +835,10 @@ class Analyzer:
         sources = definition_sources(_split_items(a[1:]), ttype)
         if sources:
             self._add_paths(a[0], "sources", sources, ctx, "PRIVATE")
+        if ttype != "custom" and not {"ALIAS", "IMPORTED", "INTERFACE"} & set(a[1:3]):
+            ctx.scope.targets.append(a[0])
+            if ctx.scope.include_dirs:
+                self._add_entries(a[0], "include_dirs", ctx.scope.include_dirs)
 
     def _cmd_add_library(self, a: list[str], ctx: Context) -> None:
         self._define_target(a, ctx, "library")
@@ -867,6 +888,17 @@ class Analyzer:
                 self._add_paths(a[0], "include_dirs", base_dirs, ctx, group.visibility,
                                 group.file_set)
             self._add_paths(a[0], "sources", group.files, ctx, group.visibility, group.file_set)
+
+    def _cmd_include_directories(self, a: list[str], ctx: Context) -> None:
+        """Applies to all targets of this directory and the ones below it."""
+        items = _split_items(a)
+        new = self._path_entries([i for i in items if i not in ("BEFORE", "AFTER", "SYSTEM")],
+                                 ctx, "PRIVATE")
+        front = "BEFORE" in items
+        at = 0 if front else len(ctx.scope.include_dirs)
+        ctx.scope.include_dirs[at:at] = new
+        for target in ctx.scope.targets:
+            self._add_entries(target, "include_dirs", new, front)
 
     def _cmd_target_include_directories(self, a: list[str], ctx: Context) -> None:
         if not a or _VAR_RE.search(a[0]):
@@ -1165,6 +1197,29 @@ def print_files(g: nx.DiGraph, top: str, depth: int, dedupe: bool,
     console.print(dep_tree(g, top, FILE_RELATIONS, depth, dedupe, keep, matches or frozenset()))
 
 
+def print_findings(report: Report, target: Optional[str] = None) -> None:
+    """Results of the include analysis, optionally of one target only."""
+    findings = [f for f in report.findings if target in (None, f.target)]
+    console.print(f"Include analysis: {len(findings)} finding{'' if len(findings) == 1 else 's'}")
+    for f in findings:
+        text = f"{f.kind}: {f.target} -> {f.owner or ' or '.join(f.candidates)}"
+        notes = [f"{f.confidence} confidence"]
+        if f.via:
+            notes.append(f"via {' -> '.join(f.via)}")
+        if f.active_in:
+            notes.append(f"in {', '.join(f.active_in)}")
+        console.print(f"  [yellow]{escape(text)}[/] [dim]({escape('; '.join(notes))})[/]")
+        for e in f.evidence[:_MAX_EVIDENCE]:
+            condition = f"  [dim]if {escape(e.condition)}[/]" if e.condition else ""
+            console.print(f"    {escape(e.text)}{condition}", soft_wrap=True)
+        if len(f.evidence) > _MAX_EVIDENCE:
+            console.print(f"    [dim]and {len(f.evidence) - _MAX_EVIDENCE} more[/]")
+    macros = sum(u.reason == "macro" for u in report.unresolved)
+    if report.unresolved:
+        console.print(f"  [dim]Unresolved #include lines: {len(report.unresolved)} "
+                      f"({macros} with a macro), see the JSON export[/]")
+
+
 def print_diagnostics(an: Analyzer, matches: Optional[set[str]] = None) -> None:
     """Cycles, unresolved names and warnings; `matches` limits the first two."""
     g = an.g
@@ -1278,6 +1333,12 @@ def main(
         "--preset", metavar="NAME",
         help="Configure this CMake preset and use the result. This runs the project's CMake "
              "code and changes the build directory. Repeatable.")] = None,
+    includes: Annotated[bool, typer.Option(
+        "--includes", help="Scan the #include lines of all sources and report headers used "
+                           "without linking their target")] = False,
+    tlog: Annotated[bool, typer.Option(
+        "--tlog", help="Also check the includes against the tlog files of an MSBuild build "
+                       "(implies --includes, needs --build-dir or --preset)")] = False,
     dot: Annotated[Optional[Path], typer.Option(
         "--dot", help="Export the graph as Graphviz DOT")] = None,
     json_out: Annotated[Optional[Path], typer.Option(
@@ -1298,6 +1359,9 @@ def main(
     if not top.is_file():
         raise typer.BadParameter(f"No CMakeLists.txt in {source_dir}", param_hint="SOURCE_DIR")
 
+    if tlog and not (build_dir or preset):
+        raise typer.BadParameter("--tlog needs --build-dir or --preset", param_hint="--tlog")
+
     try:
         builds = [load_build(d, source_dir) for d in build_dir or ()]
         for name in preset or ():
@@ -1309,6 +1373,9 @@ def main(
 
     an = Analyzer(source_dir, module_path).run(builds)
     g = an.g
+    report = analyze_includes(g, an.root, builds, tlog) if includes or tlog else None
+    if report:
+        an.warnings += report.warnings
     top_id = an._rel(top.resolve())
     dedupe = not full
 
@@ -1333,6 +1400,8 @@ def main(
             print_target(g, target, depth, dedupe, matches)
         else:
             print_overview(g, depth, dedupe, matches)
+        if report:
+            print_findings(report, target)
         print_diagnostics(an, matches)
 
     if html_out:

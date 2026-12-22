@@ -28,6 +28,7 @@ Targets (roots = not linked by any other target)
 - Keeps every place that establishes a dependency, with file and line, even if two targets are related in several ways.
 - Records the `if()` condition under which each dependency applies (JSON output).
 - Optionally compares with configured builds: finds targets from wrapper functions and shows which presets and configurations a dependency is active in.
+- Optionally scans `#include` lines and finds [headers used without linking their target](#include-analysis).
 - Detects cycles and lists unresolved names such as system libraries.
 - `--dep zlib` cuts the output down to the parts that lead to specific dependencies, which matters in large projects.
 - Exports an **interactive HTML tree** that needs no extra tools, as well as JSON and Graphviz DOT.
@@ -75,6 +76,8 @@ cmake-deps SOURCE_DIR [OPTIONS]
 | `--full` | Expand subtrees again that were already shown |
 | `--build-dir DIR` | Also read this configured build directory; runs nothing; repeatable ([details](#configured-builds)) |
 | `--preset NAME` | Configure this CMake preset and use the result; **runs the project's CMake code**; repeatable |
+| `--includes` | Scan `#include` lines and compare them with the links ([details](#include-analysis)) |
+| `--tlog` | Check the includes against the log files of an MSBuild build; implies `--includes` |
 | `-m`, `--module-path DIR` | Additional directory for `include()` modules; repeatable |
 | `--html FILE` | Write the interactive HTML tree ([details](#interactive-html-tree)) |
 | `--json FILE` | Write the complete graph as JSON ([format](#json-format)) |
@@ -159,6 +162,39 @@ The trace provides targets, links and packages, including those from wrapper fun
 
 For packages from Conan's `CMakeDeps` generator, the package table shows `conan` as the source and the version that was found.
 
+## Include analysis
+
+`--includes` follows the `#include` lines of all sources and compares the headers a target uses with the targets it links. It needs no compiler, but is more accurate with a [configured build](#configured-builds), which provides the exact include paths.
+
+```text
+Include analysis: 2 findings
+  undeclared: app -> net (medium confidence; in debug)
+    app/main.cpp:4 -> app/client.h:2 -> net/include/net/socket.h  if defined(USE_NET)
+  transitive-only: app -> core (medium confidence; via ui)
+    app/main.cpp:2 -> core/include/core/types.h
+```
+
+| Finding | Meaning |
+|---------|---------|
+| `undeclared` | The target uses a header of a target it does not link, not even indirectly |
+| `transitive-only` | The header is only available because a linked target passes it on with `PUBLIC` or `INTERFACE` |
+| `ambiguous` | Several targets could own the header, and none of them is linked directly |
+| `possibly-unused` | The target is linked, but none of its headers is used. **This is only a hint:** it can still be needed, for example for symbols declared elsewhere |
+
+An `#include` counts for the target that owns the file it is written in. If a header of `ui` includes a header of `core`, that concerns `ui`, not everyone who uses `ui`.
+
+**Who owns a header** is decided by the first rule that applies:
+
+1. A target lists it in its sources or in a `FILE_SET` (high confidence).
+2. A target exposes its directory as a `PUBLIC` or `INTERFACE` include directory; the most specific directory wins (medium). Headers of Conan packages are found the same way (high).
+3. A target is defined in the nearest directory above it (low). This rule comes before rule 2 if that directory is more specific than any include directory, for example if a target exposes the whole source tree.
+
+The confidence also drops to low if the include path is unknown and the header was found by searching the include directories of all targets (`"resolution": "guessed"`).
+
+**`--tlog`** reads the `CL.read.*.tlog` files that MSBuild writes while compiling. Build the project first, then add `--tlog` to `--build-dir` or `--preset`. Includes that the compiler really read get high confidence, those it did not read get low confidence, and headers that the scan missed are added. Headers that come from a precompiled header do not appear in these files, so they are left unconfirmed.
+
+The scanner handles comments, raw strings, line continuations and include guards. It records `#if` conditions as text and skips `#if 0`. `#include MACRO` cannot be resolved and is listed in the JSON export. Headers of the system, the SDK and the standard library are ignored.
+
 ## JSON format
 
 `--json FILE` writes the graph in the networkx node-link format, with one edge per pair of nodes. `schema_version` identifies the format.
@@ -178,6 +214,8 @@ For packages from Conan's `CMakeDeps` generator, the package table shows `conan`
 `origin` tells where evidence comes from: `static` (read from the CMake files), `trace` or `fileapi` (see [Configured builds](#configured-builds)). For the last two, `preset` names the preset or build directory. `config` is empty if the evidence holds in all its configurations. If a wrapper function created the dependency, `file` and `line` point to its call and `via` to the command inside it.
 
 With configured builds, `graph.configurations` lists what was examined, and `active_in` on each edge lists where it holds: `"debug"` for a whole preset, `"debug/Release"` for a single configuration, or an empty list if it was found in none of them.
+
+With `--includes`, edges get the additional relation `header`, with origin `include-scan` or `tlog`, for every header one target uses from another. It never affects the link tree. `graph.findings` holds the findings: `kind`, `target`, `owner` (or `candidates`), `method`, `confidence`, `via`, `active_in` and the `evidence` with its `chain` of `#include` lines. `graph.unresolved_includes` lists the lines that could not be resolved.
 
 `condition` is the text of all conditions that have to hold, or empty if the dependency always applies:
 
@@ -215,6 +253,12 @@ Without a configured build, the analysis is an approximation:
 - **Ignored input:** linker flags, built-in CMake modules and the contents of fetched external packages are ignored.
 - **Repeated includes:** a file is analyzed again only if it is included from another directory or under another condition, at most 200 times.
 
+With `--includes`:
+
+- **No preprocessor:** conditions are not evaluated, so an include counts even if its `#if` is never true.
+- **Conditional links:** in static mode, a link counts as declared even if it only holds under a condition.
+- **C++20 modules** are not followed.
+
 With configured builds:
 
 - **Only what ran counts:** "not active" means not active in the builds you passed, not that a dependency is never used.
@@ -239,6 +283,7 @@ The project has these source files:
 - `cmake_deps.py` contains a small CMake tokenizer, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
 - `cmake_deps_model.py` contains the graph model shared by all modules: node kinds, relations, evidence and file IDs. Other modules import from it, never from `cmake_deps.py`.
 - `cmake_deps_build.py` reads configured build directories (trace and File API), `cmake_deps_presets.py` configures presets.
+- `cmake_deps_includes.py` scans `#include` lines, `cmake_deps_tlog.py` reads MSBuild logs and `cmake_deps_findings.py` compares both with the links.
 - `cmake_deps_conditions.py` handles `if()` conditions and generator expressions.
 - `cmake_deps_sources.py` reads source files from the arguments of target commands.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.

@@ -35,13 +35,16 @@ PACKAGE_RELATIONS = frozenset({"find_package", "pkg-config", "FetchContent",
                                "ExternalProject", "CPM"})
 FILE_RELATIONS = frozenset({"add_subdirectory", "include", "defines"}) | PACKAGE_RELATIONS
 
+# One more relation, "header", says that a target includes headers of another
+# one (see cmake_deps_findings). It is not a declared dependency.
+
 # Where a piece of evidence comes from
 ORIGINS = ("static", "trace", "fileapi", "include-scan", "tlog")
 
 # Order in which relations and visibilities are listed; the first one present
 # becomes the summary of an edge.
 _RELATION_ORDER = ("link", "alias", "component", "build-order", "defines",
-                   "add_subdirectory", "include", *sorted(PACKAGE_RELATIONS))
+                   "add_subdirectory", "include", *sorted(PACKAGE_RELATIONS), "header")
 _VISIBILITY_ORDER = ("PUBLIC", "INTERFACE", "PRIVATE", "")
 
 
