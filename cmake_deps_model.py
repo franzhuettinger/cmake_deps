@@ -155,6 +155,39 @@ def edge_description(d: dict) -> str:
                      for r in edge_relations(d))
 
 
+def edge_condition(d: dict) -> str:
+    """Condition under which an edge holds, '' if it always applies.
+
+    Alternatives are joined with OR. Includes only count if nothing else
+    establishes the edge, because they do not declare a dependency.
+    """
+    evidence = [e for e in d.get("evidence", ()) if e.relation != "header"] or d.get("evidence", ())
+    # A place without condition that was only seen in one configuration depends
+    # on that configuration, see `active_in`.
+    if any(not e.condition and not e.config for e in evidence):
+        return ""
+    conditions = list(dict.fromkeys(e.condition for e in evidence if e.condition))
+    return conditions[0] if len(conditions) == 1 else " OR ".join(f"({c})" for c in conditions)
+
+
+def edge_sites(d: dict) -> List[str]:
+    """Distinct places that declare an edge, as "file:line"."""
+    return list(dict.fromkeys(f"{e.file}:{e.line}" if e.line else e.file
+                              for e in d.get("evidence", ()) if e.file and e.relation != "header"))
+
+
+def summarize_edges(g: nx.DiGraph) -> None:
+    """Set the edge attributes `condition` and, after an include analysis, `finding`."""
+    for _, _, d in g.edges(data=True):
+        d["condition"] = edge_condition(d)
+    kinds: Dict[tuple, List[str]] = {}
+    for f in g.graph.get("findings", ()):
+        kinds.setdefault((f["target"], f["owner"]), []).append(f["kind"])
+    for edge, found in kinds.items():
+        if g.has_edge(*edge):
+            g.edges[edge]["finding"] = ", ".join(dict.fromkeys(found))
+
+
 # --------------------------------------------------------------------------- #
 # Configurations
 # --------------------------------------------------------------------------- #

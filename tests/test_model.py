@@ -126,7 +126,7 @@ def test_html_has_all_relations(project, tmp_path):
     _, data = html_data(path)
     names = [n["n"] for n in data["nodes"]]
     edge, = [e for e in data["edges"] if (names[e[0]], names[e[1]]) == ("a", "b")]
-    assert edge[2:] == [["link", "build-order"], "public", "link (public, private), build-order"]
+    assert edge[2:5] == [["link", "build-order"], "public", "link (public, private), build-order"]
 
 
 # -- Paths ------------------------------------------------------------------ #

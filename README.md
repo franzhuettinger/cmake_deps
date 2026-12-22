@@ -26,10 +26,11 @@ Targets (roots = not linked by any other target)
 - Finds targets and their links (`target_link_libraries()` with `PUBLIC`/`PRIVATE`/`INTERFACE`, `add_dependencies()`, aliases).
 - Finds external packages: `find_package()` (with version and components), `pkg_check_modules()`, `FetchContent_Declare()`, `ExternalProject_Add()` and CPM.
 - Keeps every place that establishes a dependency, with file and line, even if two targets are related in several ways.
-- Records the `if()` condition under which each dependency applies (JSON output).
+- Shows the `if()` condition under which each dependency applies.
 - Optionally compares with configured builds: finds targets from wrapper functions and shows which presets and configurations a dependency is active in.
 - Optionally scans `#include` lines and finds [headers used without linking their target](#include-analysis).
 - Optionally lists [source files that belong to no target](#files-in-no-target).
+- [Fails a CI job](#checks-in-ci) when a new undeclared dependency appears.
 - Detects cycles and lists unresolved names such as system libraries.
 - `--dep zlib` cuts the output down to the parts that lead to specific dependencies, which matters in large projects.
 - Exports an **interactive HTML tree** that needs no extra tools, as well as JSON and Graphviz DOT.
@@ -81,6 +82,9 @@ cmake-deps SOURCE_DIR [OPTIONS]
 | `--tlog` | Check the includes against the log files of an MSBuild build; implies `--includes` |
 | `--uncaptured` | List C/C++ files that belong to no target ([details](#files-in-no-target)) |
 | `--exclude GLOB` | Files or directories that `--uncaptured` ignores, relative to `SOURCE_DIR`; repeatable |
+| `--check` | Exit with code 3 if there are undeclared dependencies; implies `--includes` ([details](#checks-in-ci)) |
+| `--baseline FILE` | Known undeclared dependencies that `--check` accepts |
+| `--update-baseline` | Write the current undeclared dependencies to the `--baseline` file |
 | `-m`, `--module-path DIR` | Additional directory for `include()` modules; repeatable |
 | `--html FILE` | Write the interactive HTML tree ([details](#interactive-html-tree)) |
 | `--json FILE` | Write the complete graph as JSON ([format](#json-format)) |
@@ -110,7 +114,7 @@ cmake-deps ~/src/myproject --dot deps.dot -q && dot -Tsvg deps.dot -o deps.svg
 
 The default mode shows one tree per root target (a target that no other target links to) and a table of external packages. All modes then list cycles, unresolved names and warnings, such as an `add_subdirectory()` whose directory is missing.
 
-The note in parentheses lists how a dependency is declared. `(public, private, build-order)` means that it is linked with different visibilities in different places and also appears in `add_dependencies()`.
+The note in parentheses lists how a dependency is declared. `(public, private, build-order)` means that it is linked with different visibilities in different places and also appears in `add_dependencies()`. `if WIN32` shows the condition under which it applies; long conditions are shortened, the JSON export has the full text. With [configured builds](#configured-builds), `only in debug` names the presets and configurations it was found in.
 
 Colors: green for targets, magenta for external packages and components, yellow for names that are referenced but not defined, cyan for CMake files. A dependency that appears more than once is expanded only the first time; later occurrences are marked `… (shown above)`. Use `--full` to expand every occurrence.
 
@@ -139,8 +143,8 @@ Examined configurations: debug (Debug), release (Release)
 Targets (roots = not linked by any other target)
 └── app executable
     ├── core library:static (private)
-    ├── memcheck library:static (private; only in debug)
-    └── winsock library:static (private; not active in any examined configuration)
+    ├── memcheck library:static (private; if ENABLE_MEMCHECK; only in debug)
+    └── winsock library:static (private; if WIN32; not active in any examined configuration)
 ```
 
 **`--preset NAME`** runs `cmake --preset NAME` with tracing enabled. This executes the project's CMake code and updates the preset's build directory. The command is printed first. `cmake-deps` never deletes anything, never uses `--fresh` and never runs `conan install`; if Conan's files are missing, run that yourself first. CMake's output goes to stderr.
@@ -223,13 +227,39 @@ Orphans also show which targets they depend on. Their include path is unknown, s
 
 The confidence of an orphan is high with configured builds, medium without them, and low if it may belong to a target whose sources are unknown or is passed to an unknown function such as `my_add_library()`. Projects that use such functions therefore need a configured build for a useful result. Without configured builds, conditions are not decided, so there are no `inactive` files. Version control and build directories are skipped.
 
+## Checks in CI
+
+`--check` exits with code 3 if a target uses headers of a target it does not link, that is, if there is an `undeclared` finding. Other findings do not fail the check. Exports are still written.
+
+```bash
+cmake-deps . --preset debug --check --quiet
+```
+
+If a project already has undeclared dependencies, record them in a baseline file once and commit it:
+
+```bash
+cmake-deps . --preset debug --baseline deps-baseline.json --update-baseline
+```
+
+From then on, only new ones fail the check:
+
+```bash
+cmake-deps . --preset debug --check --baseline deps-baseline.json
+```
+
+The baseline contains pairs of target names, no lines, so it stays valid when code moves. It also means that further includes between a known pair are accepted. Entries that are no longer found are listed but do not fail the check; run `--update-baseline` to remove them. Always use the same presets for both commands.
+
+- All confidence levels count, except findings that `--tlog` refutes completely.
+- The result names the number of targets that were checked. Targets from wrapper functions are missing without a configured build, so a passed check only covers what the analysis could see.
+- Exit codes: 0 passed, 1 error (for example a failed configure run), 2 wrong usage or unreadable baseline, 3 undeclared dependencies.
+
 ## JSON format
 
 `--json FILE` writes the graph in the networkx node-link format, with one edge per pair of nodes. `schema_version` identifies the format.
 
 ```json
 {
-  "source": "a", "target": "b", "relation": "link", "visibility": "PUBLIC",
+  "source": "a", "target": "b", "relation": "link", "visibility": "PUBLIC", "condition": "",
   "evidence": [
     {"relation": "link", "visibility": "PUBLIC", "file": "CMakeLists.txt", "line": 3,
      "condition": "", "preset": "", "config": "", "origin": "static", "via": ""}
@@ -237,15 +267,15 @@ The confidence of an orphan is high with configured builds, medium without them,
 }
 ```
 
-`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. File IDs always use `/`, on Windows too.
+`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. `condition` on the edge is empty if at least one place applies unconditionally; otherwise the conditions of all places are joined with `OR`. File IDs always use `/`, on Windows too.
 
 `origin` tells where evidence comes from: `static` (read from the CMake files), `trace` or `fileapi` (see [Configured builds](#configured-builds)). For the last two, `preset` names the preset or build directory. `config` is empty if the evidence holds in all its configurations. If a wrapper function created the dependency, `file` and `line` point to its call and `via` to the command inside it.
 
 With configured builds, `graph.configurations` lists what was examined, and `active_in` on each edge lists where it holds: `"debug"` for a whole preset, `"debug/Release"` for a single configuration, or an empty list if it was found in none of them.
 
-With `--includes`, edges get the additional relation `header`, with origin `include-scan` or `tlog`, for every header one target uses from another. It never affects the link tree. `graph.findings` holds the findings: `kind`, `target`, `owner` (or `candidates`), `method`, `confidence`, `via`, `active_in` and the `evidence` with its `chain` of `#include` lines. `graph.unresolved_includes` lists the lines that could not be resolved.
+With `--includes`, edges get the additional relation `header`, with origin `include-scan` or `tlog`, for every header one target uses from another, and `finding` names the kind of finding, if any. It never affects the link tree. `graph.findings` holds the findings: `kind`, `target`, `owner` (or `candidates`), `method`, `confidence`, `via`, `active_in` and the `evidence` with its `chain` of `#include` lines. `graph.unresolved_includes` lists the lines that could not be resolved.
 
-`condition` is the text of all conditions that have to hold, or empty if the dependency always applies:
+The `condition` of an `evidence` entry is the text of all conditions that have to hold, or empty if the dependency always applies:
 
 - Nested `if()` blocks are joined with `AND`. `elseif()` and `else()` include the negated earlier branches, for example `NOT WIN32 AND APPLE`.
 - Files added under a condition with `add_subdirectory()` or `include()` inherit it.
@@ -256,7 +286,7 @@ Target nodes list their files in `sources` and their include directories in `inc
 
 **Changed in schema version 2** (version 1 had no `schema_version` field):
 
-- `schema_version`, `evidence`, `active_in`, `sources`, `include_dirs` and `defines` are new.
+- `schema_version`, `evidence`, `condition`, `active_in`, `finding`, `sources`, `include_dirs` and `defines` are new.
 - `relation` and `visibility` used to hold whatever was found last, so a link could be reported as `build-order`. They are now the summary described above.
 - On Windows, file IDs used to contain backslashes.
 
@@ -268,7 +298,15 @@ Target nodes list their files in `sources` and their include directories in `inc
 - The filter field works like `--dep`. Press `/` to jump into it.
 - Clicking a node shows its details: type, version, defining file, direct dependencies and direct users.
 - **Who uses this?** shows everything that depends on a node, directly or transitively, e.g. all targets affected by `ZLIB::ZLIB`.
+- Each dependency shows its condition. The details add the file and line that declare it.
+- With configured builds, a menu limits the page to one preset or configuration. Under "All configurations", dependencies that are active nowhere are faded.
+- With `--includes`, undeclared dependencies appear as thick red lines and `transitive-only` ones as orange lines. A checkbox hides them.
+- With `--includes` or `--uncaptured`, the **Findings** view lists all results with their `#include` chains.
 - Switch between the target graph and the file hierarchy. Cycles, unresolved names and warnings are listed in the header.
+
+## Graphviz
+
+`--dot FILE` writes one edge per pair of nodes, labeled with its relations, its condition and the configurations it is active in. Undeclared dependencies are dashed and red, `transitive-only` ones dashed and orange, and edges that are active in no configured build are gray. Files that belong to no target are not included.
 
 ## Limitations
 
@@ -286,6 +324,12 @@ With `--includes`:
 - **No preprocessor:** conditions are not evaluated, so an include counts even if its `#if` is never true.
 - **Conditional links:** in static mode, a link counts as declared even if it only holds under a condition.
 - **C++20 modules** are not followed.
+- **Only includes are compared:** a missing link without a header, for example for a function declared by hand, is not found.
+
+With `--uncaptured`:
+
+- **"In no target" is relative:** it means in none of the targets that were found. Without a configured build, that excludes targets from wrapper functions.
+- **Guessed includes:** the include path of an orphan is unknown, so its dependencies are estimates.
 
 With configured builds:
 
@@ -313,6 +357,7 @@ The project has these source files:
 - `cmake_deps_build.py` reads configured build directories (trace and File API), `cmake_deps_presets.py` configures presets.
 - `cmake_deps_includes.py` scans `#include` lines, `cmake_deps_tlog.py` reads MSBuild logs and `cmake_deps_findings.py` compares both with the links.
 - `cmake_deps_uncaptured.py` finds files that belong to no target.
+- `cmake_deps_check.py` compares findings with a baseline for `--check`.
 - `cmake_deps_conditions.py` handles `if()` conditions and generator expressions.
 - `cmake_deps_sources.py` reads source files from the arguments of target commands.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.

@@ -201,9 +201,9 @@ def test_terminal_and_json_show_activity(two_builds, tmp_path):
     out = run(root, "--build-dir", dirs[0], "--build-dir", dirs[1], "--json", tmp_path / "x.json",
               "--dot", tmp_path / "x.dot", "--html", tmp_path / "x.html")
     assert [x.split("── ")[1].strip() for x in out.splitlines() if " both " in x] == ["both (public)"]
-    assert "one (public; only in out/one)" in out
-    assert "none (public; not active in any examined configuration)" in out
-    assert "dbg (public; only in out/one/Debug, out/two/Debug)" in out
+    assert "one (public; if WITH_X; only in out/one)" in out
+    assert "none (public; if NEVER; not active in any examined configuration)" in out
+    assert "dbg (public; if CONFIG:Debug; only in out/one/Debug, out/two/Debug)" in out
     assert "Examined configurations: out/one (Debug, Release), out/two (Debug, Release)" in out
     data = json.loads((tmp_path / "x.json").read_text(encoding="utf-8"))
     assert data["graph"]["configurations"][0] == {

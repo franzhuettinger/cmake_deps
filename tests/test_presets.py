@@ -138,7 +138,7 @@ def test_real_cmake_end_to_end(project, tmp_path):
           configurePresets=[preset("plain", "OFF"), preset("extra", "ON")])
     out = run(root, "--preset", "plain", "--preset", "extra", "--json", tmp_path / "x.json")
     assert "wrapped library:static" in out
-    assert "extra library:static (private; only in extra)" in out
+    assert "extra library:static (private; if WITH_EXTRA; only in extra)" in out
     data = json.loads((tmp_path / "x.json").read_text(encoding="utf-8"))
     node, = [n for n in data["nodes"] if n["id"] == "wrapped"]
     for origin in ("trace", "fileapi"):

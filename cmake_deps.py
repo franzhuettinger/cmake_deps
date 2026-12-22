@@ -47,14 +47,16 @@ from rich.table import Table
 from rich.tree import Tree
 
 from cmake_deps_build import Build, BuildError, load_build
+from cmake_deps_check import (EXIT_CODE, CheckResult, check_report, load_baseline,
+                              write_baseline)
 from cmake_deps_conditions import (ConditionStack, Terms, expand_genex, join_terms, merge_terms,
                                    split_items)
 from cmake_deps_findings import COMPILED_SUFFIXES, HEADER_SUFFIXES, Report, analyze_includes
 from cmake_deps_html import render_html
 from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, LIST_ATTRIBUTES, SCHEMA_VERSION,
                               DefineEntry, Evidence, Kind, PathEntry, activity_text, add_evidence,
-                              edge_description, edge_relations, edge_text, file_id, has_relation,
-                              path_key, plain_graph, relation_subgraph, set_activity)
+                              edge_description, edge_relations, edge_sites, edge_text, file_id, has_relation,
+                              path_key, plain_graph, relation_subgraph, set_activity, summarize_edges)
 from cmake_deps_presets import configure_preset
 from cmake_deps_sources import VISIBILITIES, definition_sources, target_sources_groups
 from cmake_deps_uncaptured import CATEGORIES, UncapturedFile, find_uncaptured
@@ -88,6 +90,10 @@ _FILE_SUFFIXES = COMPILED_SUFFIXES | HEADER_SUFFIXES
 
 # Evidence shown per finding in the terminal
 _MAX_EVIDENCE = 3
+# Evidence per finding in the HTML export
+_MAX_HTML_EVIDENCE = 20
+# Characters of a condition shown in the terminal and in DOT labels
+_MAX_CONDITION = 80
 # Files shown per category of --uncaptured
 _MAX_FILES = 20
 
@@ -1145,6 +1151,10 @@ def _label(g: nx.DiGraph, n: str, highlight: bool = False) -> str:
     return f"[{style}]{escape(n)}[/]" + (f" [dim]{escape(extra)}[/]" if extra else "")
 
 
+def _clip(text: str, length: int) -> str:
+    return text if len(text) <= length else text[:length - 1] + "…"
+
+
 def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: int,
              dedupe: bool = True, keep: Optional[set[str]] = None,
              highlight: frozenset[str] | set[str] = frozenset(),
@@ -1174,7 +1184,9 @@ def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: in
         for succ in children(node):
             text = _label(g, succ, succ in highlight)
             d = g.edges[node, succ]
-            notes = [n for n in (edge_text(d, relations), activity_text(g, d)) if n]
+            condition = _clip(d.get("condition", ""), _MAX_CONDITION)
+            notes = [n for n in (edge_text(d, relations), condition and f"if {condition}",
+                                 activity_text(g, d)) if n]
             if notes:
                 text += f" [dim]({escape('; '.join(notes))})[/]"
             if succ in path:
@@ -1264,6 +1276,29 @@ def print_findings(report: Report, target: Optional[str] = None) -> None:
                       f"({macros} with a macro), see the JSON export[/]")
 
 
+def _dependencies(count: int) -> str:
+    return f"{count or 'no'} undeclared dependenc{'y' if count == 1 else 'ies'}"
+
+
+def print_check(result: CheckResult, targets: int) -> None:
+    """Result of --check. `targets` shows whether there was anything to check."""
+    notes = f" ({result.known} known from the baseline)" if result.known else ""
+    if result.new:
+        console.print(f"[red]Check failed: {_dependencies(len(result.new))}[/]{notes}")
+    else:
+        new = "new " if result.known else ""
+        console.print(f"[green]Check passed: no {new}undeclared dependencies in {targets} "
+                      f"target{'' if targets == 1 else 's'}[/]{notes}")
+    for f in result.new:
+        details = "; ".join([f"{f.confidence} confidence"]
+                            + ([f"in {', '.join(f.active_in)}"] if f.active_in else []))
+        console.print(escape(f"  {f.target} -> {f.owner} ({details}): {f.evidence[0].text}"),
+                      soft_wrap=True)
+    for target, owner in result.stale:
+        console.print(f"  [dim]In the baseline, but no longer found: "
+                      f"{escape(target)} -> {escape(owner)}[/]", soft_wrap=True)
+
+
 def print_uncaptured(files: list[UncapturedFile]) -> None:
     """Files in no target. Headers are normally not listed in targets, so those
     that are included are only counted."""
@@ -1320,11 +1355,16 @@ def export_json(g: nx.DiGraph, path: Path) -> None:
 
 def _dot_quote(value: object) -> str:
     """A DOT double-quoted string (IDs like Qt6::Core need quoting)."""
-    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    text = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + text.replace("\n", "\\n") + '"'
 
 
 def _dot_attrs(attrs: dict) -> str:
     return ", ".join(f"{k}={_dot_quote(v)}" for k, v in attrs.items() if v not in (None, ""))
+
+
+# Edges that no CMake file declares are dashed and use these colors.
+_DOT_FINDING_COLORS = {"undeclared": "red", "transitive-only": "orange"}
 
 
 def export_dot(g: nx.DiGraph, path: Path) -> None:
@@ -1336,13 +1376,25 @@ def export_dot(g: nx.DiGraph, path: Path) -> None:
         lines.append(f"  {_dot_quote(n)} [{_dot_attrs(attrs)}];")
     for u, v, d in sorted(g.edges(data=True), key=lambda e: (e[0], e[1])):
         attrs = {k: x for k, x in d.items() if k not in ("evidence", "active_in")}
-        attrs["label"] = ", ".join(edge_relations(d))
+        condition = _clip(d.get("condition", ""), _MAX_CONDITION)
+        activity = activity_text(g, d)
+        attrs["active_in"] = ", ".join(d.get("active_in", ()))
+        attrs["label"] = "\n".join(x for x in (
+            ", ".join(edge_relations(d)), condition and f"if {condition}", activity) if x)
+        findings = d.get("finding", "").split(", ")
+        color = next((c for kind, c in _DOT_FINDING_COLORS.items() if kind in findings), "")
+        if color:
+            attrs.update(color=color, fontcolor=color, style="dashed")
+        elif d.get("active_in") == []:
+            attrs.update(color="gray", fontcolor="gray")
         lines.append(f"  {_dot_quote(u)} -> {_dot_quote(v)} [{_dot_attrs(attrs)}];")
     lines.append("}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]] = None) -> None:
+def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]] = None,
+                report: Optional[Report] = None,
+                uncaptured: Optional[list[UncapturedFile]] = None) -> None:
     """Write a self-contained, interactive HTML tree (see cmake_deps_html)."""
     g = an.g
     names = sorted(g.nodes)
@@ -1350,14 +1402,51 @@ def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]
     nodes = [{"n": n, "k": d["kind"].value, "t": d.get("type") or d.get("via") or "",
               "v": d.get("version", ""), "f": d.get("defined_in", "")}
              for n, d in ((n, g.nodes[n]) for n in names)]
-    edges = [[idx[u], idx[v], edge_relations(d), d.get("visibility", "").lower(),
-              edge_description(d)]
-             for u, v, d in g.edges(data=True)]
-    data = {
+    # Configurations are numbered; edges and findings refer to these numbers.
+    labels: list[str] = []
+    presets: list[tuple[str, list[int]]] = []
+    numbers: dict[str, list[int]] = {}
+    for c in g.graph.get("configurations", ()):
+        if not c["trace"]:
+            continue
+        single = len(c["configs"]) < 2
+        own = list(range(len(labels), len(labels) + max(len(c["configs"]), 1)))
+        numbers[c["name"]] = own
+        if not single:
+            presets.append((c["name"], own))
+        for number, config in zip(own, c["configs"] or [""]):
+            numbers[f"{c['name']}/{config}"] = [number]
+            labels.append(c["name"] if single else f"{c['name']}/{config}")
+
+    def active(names: Optional[Iterable[str]]) -> Optional[list[int]]:
+        """None if nothing is known about the configurations."""
+        if names is None or not labels:
+            return None
+        return sorted({i for n in names for i in numbers.get(n, ())})
+
+    # Includes that match no declared dependency are not edges but findings.
+    edges = [[idx[u], idx[v], [r for r in edge_relations(d) if r != "header"],
+              d.get("visibility", "").lower(),
+              edge_description(d).replace(", header", ""), d.get("condition", ""),
+              active(d.get("active_in")), edge_sites(d)[:_MAX_EVIDENCE]]
+             for u, v, d in g.edges(data=True) if edge_relations(d) != ["header"]]
+    findings = [{"k": f.kind, "t": idx[f.target], "o": idx.get(f.owner), "on": f.owner,
+                 "c": f.candidates, "cf": f.confidence, "via": f.via,
+                 # Seen only in a build without trace: nothing to filter by
+                 "a": active(f.active_in) or None, "n": len(f.evidence),
+                 "e": [[e.text, e.condition, e.confidence]
+                       for e in f.evidence[:_MAX_HTML_EVIDENCE]]}
+                for f in (report.findings if report else ())]
+    lost = [{k: v for k, v in asdict(f).items() if k != "includes"} for f in uncaptured or ()]
+    data: dict = {
         "title": g.nodes[top].get("project") or an.root.name,
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "nodes": nodes,
         "edges": edges,
+        "labels": labels,
+        "presets": presets,
+        "findings": findings,
+        "uncaptured": lost,
         "views": {
             "targets": {"label": "Targets", "roots": [idx[r] for r in root_targets(g)],
                         "rels": sorted(LINK_RELATIONS),
@@ -1371,6 +1460,8 @@ def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]
         "warnings": an.warnings,
         "filter": " ".join(patterns or []),
     }
+    if report or uncaptured is not None:
+        data["views"]["findings"] = {"label": "Findings", "count": len(findings) + len(lost)}
     path.write_text(render_html(data), encoding="utf-8")
 
 
@@ -1414,6 +1505,15 @@ def main(
     exclude: Annotated[Optional[List[str]], typer.Option(
         "--exclude", metavar="GLOB", help="Files or directories that --uncaptured ignores, "
                                           "relative to SOURCE_DIR. Repeatable.")] = None,
+    check: Annotated[bool, typer.Option(
+        "--check", help=f"Exit with code {EXIT_CODE} if a target uses headers of a target it "
+                        "does not link (implies --includes)")] = False,
+    baseline: Annotated[Optional[Path], typer.Option(
+        "--baseline", metavar="FILE", dir_okay=False,
+        help="Known undeclared dependencies that --check accepts")] = None,
+    update_baseline: Annotated[bool, typer.Option(
+        "--update-baseline", help="Write the current undeclared dependencies to the --baseline "
+                                  "file (implies --includes)")] = False,
     dot: Annotated[Optional[Path], typer.Option(
         "--dot", help="Export the graph as Graphviz DOT")] = None,
     json_out: Annotated[Optional[Path], typer.Option(
@@ -1440,6 +1540,20 @@ def main(
     if exclude and not uncaptured:
         raise typer.BadParameter("--exclude needs --uncaptured", param_hint="--exclude")
 
+    if update_baseline and not baseline:
+        raise typer.BadParameter("--update-baseline needs --baseline")
+    if update_baseline and (check or target):
+        raise typer.BadParameter("--check and --target cannot be combined with --update-baseline")
+    if baseline and not (check or update_baseline):
+        raise typer.BadParameter("--baseline needs --check or --update-baseline")
+    known: set[tuple[str, str]] = set()
+    if check and baseline:
+        try:
+            known = load_baseline(baseline)
+        except ValueError as e:
+            raise typer.BadParameter(str(e)) from e
+    includes = includes or tlog or check or update_baseline
+
     try:
         builds = [load_build(d, source_dir) for d in build_dir or ()]
         for name in preset or ():
@@ -1453,12 +1567,13 @@ def main(
     g = an.g
     report: Optional[Report] = None
     lost: Optional[list[UncapturedFile]] = None
-    if includes or tlog or uncaptured:
-        report = analyze_includes(g, an.root, builds, tlog, record=includes or tlog)
+    if includes or uncaptured:
+        report = analyze_includes(g, an.root, builds, tlog, record=includes)
         an.warnings += report.warnings
         if uncaptured and report.analysis:
             lost = find_uncaptured(report.analysis, exclude or (), an.mentioned)
             g.graph["uncaptured_files"] = [asdict(f) for f in lost]
+    summarize_edges(g)
     top_id = an._rel(top.resolve())
     dedupe = not full
 
@@ -1483,14 +1598,14 @@ def main(
             print_target(g, target, depth, dedupe, matches)
         else:
             print_overview(g, depth, dedupe, matches)
-        if report and (includes or tlog):
+        if report and includes:
             print_findings(report, target)
         if lost is not None:
             print_uncaptured(lost)
         print_diagnostics(an, matches)
 
     if html_out:
-        export_html(an, html_out, top_id, dep)
+        export_html(an, html_out, top_id, dep, report if includes else None, lost)
         console.print(f"HTML → {html_out}")
     if json_out:
         export_json(g, json_out)
@@ -1498,6 +1613,19 @@ def main(
     if dot:
         export_dot(g, dot)
         console.print(f"DOT → {dot}  (render: dot -Tsvg {dot} -o deps.svg)")
+
+    if report and update_baseline and baseline:
+        count = write_baseline(baseline, report)
+        console.print(f"Baseline with {_dependencies(count)} → {baseline}", soft_wrap=True)
+    if report and check:
+        if quiet:  # else already shown
+            for w in report.warnings:
+                console.print(f"[dim yellow]⚠ {escape(w)}[/]", soft_wrap=True)
+        result = check_report(report, known, target)
+        targets = 1 if target else sum(k == Kind.TARGET for _, k in g.nodes(data="kind"))
+        print_check(result, targets)
+        if result.new:
+            raise typer.Exit(EXIT_CODE)
 
 
 if sys.version_info < (3, 10):  # pragma: no cover - exercised by the 3.9 CI job
