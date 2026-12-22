@@ -58,6 +58,7 @@ app = typer.Typer(add_completion=False, help=__doc__.strip().split("\n\n")[0])
 # Constants
 # --------------------------------------------------------------------------- #
 _VAR_RE = re.compile(r"\$\{([A-Za-z0-9_.+-]+)\}")
+_VAR_TOKEN_RE = re.compile(r"(\$\{|\})")
 _GLOB_CHARS = frozenset("*?[")
 
 # target_link_libraries(): visibility keywords and their normalized form
@@ -330,12 +331,25 @@ class Scope:
             scope.vars[name] = value
 
     def expand(self, s: str) -> str:
-        for _ in range(5):  # resolve nested ${${x}} with a bounded depth
-            new = _VAR_RE.sub(lambda m: self.vars.get(m.group(1), m.group(0)), s)
-            if new == s:
-                break
-            s = new
-        return s
+        """Replace ${VAR} references in one pass, nested ones from the inside out.
+
+        Substituted values are not expanded again: they were expanded when they
+        were set, and rescanning a value that contains its own unresolved name
+        would grow exponentially. Undefined references stay in the text.
+        """
+        if "${" not in s:
+            return s
+        stack: List[List[str]] = [[]]  # text parts; one level per open "${"
+        for token in _VAR_TOKEN_RE.split(s):
+            if token == "${":
+                stack.append([])
+            elif token == "}" and len(stack) > 1:
+                name = "".join(stack.pop())
+                stack[-1].append(self.vars.get(name, f"${{{name}}}"))
+            else:
+                stack[-1].append(token)
+        # An unclosed "${" is plain text.
+        return "${".join("".join(parts) for parts in stack)
 
 
 @dataclass
