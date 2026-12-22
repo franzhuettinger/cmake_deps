@@ -191,7 +191,7 @@ An `#include` counts for the target that owns the file it is written in. If a he
 
 The confidence also drops to low if the include path is unknown and the header was found by searching the include directories of all targets (`"resolution": "guessed"`).
 
-**`--tlog`** reads the `CL.read.*.tlog` files that MSBuild writes while compiling. Build the project first, then add `--tlog` to `--build-dir` or `--preset`. Includes that the compiler really read get high confidence, those it did not read get low confidence, and headers that the scan missed are added. Headers that come from a precompiled header do not appear in these files, so they are left unconfirmed.
+**`--tlog`** reads the `CL.read.*.tlog` files that MSBuild writes while compiling. Build the project first, then add `--tlog` to `--build-dir` or `--preset`. Includes that the compiler really read get high confidence, those it did not read get low confidence, and headers that the scan missed are added. Headers that come from a precompiled header do not appear in these files, so they are left unconfirmed. MSBuild does not log files below `%TEMP%` and `AppData`, so the project must be located elsewhere.
 
 The scanner handles comments, raw strings, line continuations and include guards. It records `#if` conditions as text and skips `#if 0`. `#include MACRO` cannot be resolved and is listed in the JSON export. Headers of the system, the SDK and the standard library are ignored.
 

@@ -384,8 +384,13 @@ class _IncludeAnalysis:
         if any(use.header in read for read in logs.values()):
             return True
         read = logs.get(use.source)
-        # Headers inside a precompiled header do not appear in the log.
+        # Headers inside a precompiled header do not appear in the log, and
+        # MSBuild leaves out everything below %TEMP% and AppData. Without any
+        # header of the project, the log proves nothing.
         if read is None or any(name.lower().endswith(".pch") for name in read.values()):
+            return None
+        prefix = path_key(self.root).rstrip(os.sep) + os.sep
+        if not any(key.startswith(prefix) and key not in logs for r in logs.values() for key in r):
             return None
         return False
 

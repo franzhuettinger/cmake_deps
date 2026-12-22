@@ -5,13 +5,17 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
+from conftest import write_project
 from fake_build import FakeBuild, compile_group
 
 from cmake_deps import Analyzer
 from cmake_deps_build import load_build
 from cmake_deps_findings import analyze_includes
+from cmake_deps_includes import read_text
 from test_cli import run
 
 
@@ -316,6 +320,10 @@ def test_tlog_confirms_and_refutes(tlog_project):
     write_tlog(build, "app", "Debug", source, root / "b/include/b/b.h")
     f, = [f for f in check(root, build, tlog=True)[1].findings if f.target == "app"]
     assert (f.confidence, f.evidence[0].confirmed) == ("low", False)
+    # A log without any project header proves nothing, see MSBuild and %TEMP%.
+    write_tlog(build, "app", "Debug", source, "/sdk/stdio.h")
+    f, = [f for f in check(root, build, tlog=True)[1].findings if f.target == "app"]
+    assert (f.confidence, f.evidence[0].confirmed) == ("medium", None)
     # With a precompiled header the log is incomplete and refutes nothing.
     write_tlog(build, "app", "Debug", source, build / "app.pch")
     f, = [f for f in check(root, build, tlog=True)[1].findings if f.target == "app"]
@@ -337,8 +345,14 @@ def test_tlog_option_needs_a_build(tlog_project):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="MSBuild writes tlogs only on Windows")
-def test_real_msbuild_tlog(project, tmp_path):
-    root = project({
+def test_real_msbuild_tlog(tmp_path):
+    # MSBuild does not log files below %TEMP%, where pytest puts tmp_path.
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as d:
+        check_real_msbuild_tlog(Path(d), tmp_path)
+
+
+def check_real_msbuild_tlog(root, tmp_path):
+    write_project(root, {
         "CMakeLists.txt": """
             cmake_minimum_required(VERSION 3.21)
             project(Demo C)
@@ -355,6 +369,6 @@ def test_real_msbuild_tlog(project, tmp_path):
     subprocess.run([shutil.which("cmake"), "--build", "build", "--config", "Debug"], cwd=root, check=True)
     run(root, "--preset", "p", "--tlog", "--json", tmp_path / "x.json", "-q")
     findings = json.loads((tmp_path / "x.json").read_text(encoding="utf-8"))["graph"]["findings"]
-    logs = [str(p.relative_to(root)) for p in (root / "build").rglob("*.tlog")]
+    logs = [read_text(p)[:1500] for p in (root / "build").rglob("CL.read.*.tlog")]
     assert [(f["kind"], f["target"], f["owner"], f["evidence"][0]["header"]) for f in findings] == [
         ("undeclared", "app", "used", "used/Used.h")], logs
