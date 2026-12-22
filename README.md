@@ -29,6 +29,7 @@ Targets (roots = not linked by any other target)
 - Records the `if()` condition under which each dependency applies (JSON output).
 - Optionally compares with configured builds: finds targets from wrapper functions and shows which presets and configurations a dependency is active in.
 - Optionally scans `#include` lines and finds [headers used without linking their target](#include-analysis).
+- Optionally lists [source files that belong to no target](#files-in-no-target).
 - Detects cycles and lists unresolved names such as system libraries.
 - `--dep zlib` cuts the output down to the parts that lead to specific dependencies, which matters in large projects.
 - Exports an **interactive HTML tree** that needs no extra tools, as well as JSON and Graphviz DOT.
@@ -78,6 +79,8 @@ cmake-deps SOURCE_DIR [OPTIONS]
 | `--preset NAME` | Configure this CMake preset and use the result; **runs the project's CMake code**; repeatable |
 | `--includes` | Scan `#include` lines and compare them with the links ([details](#include-analysis)) |
 | `--tlog` | Check the includes against the log files of an MSBuild build; implies `--includes` |
+| `--uncaptured` | List C/C++ files that belong to no target ([details](#files-in-no-target)) |
+| `--exclude GLOB` | Files or directories that `--uncaptured` ignores, relative to `SOURCE_DIR`; repeatable |
 | `-m`, `--module-path DIR` | Additional directory for `include()` modules; repeatable |
 | `--html FILE` | Write the interactive HTML tree ([details](#interactive-html-tree)) |
 | `--json FILE` | Write the complete graph as JSON ([format](#json-format)) |
@@ -195,6 +198,31 @@ The confidence also drops to low if the include path is unknown and the header w
 
 The scanner handles comments, raw strings, line continuations and include guards. It records `#if` conditions as text and skips `#if 0`. `#include MACRO` cannot be resolved and is listed in the JSON export. Headers of the system, the SDK and the standard library are ignored.
 
+## Files in no target
+
+`--uncaptured` lists the C and C++ files below `SOURCE_DIR` that no target contains. Pass all your presets, because a file counts as captured if any of them compiles it:
+
+```bash
+cmake-deps . --preset debug --preset release --uncaptured --exclude third_party
+```
+
+```text
+Files in no target: 1 orphan, 1 inactive, 42 included-only
+  orphan: old/legacy.cpp (high confidence; depends on core)
+  inactive: src/win.cpp (medium confidence; core if WIN32)
+  included-only: src/impl.cpp (medium confidence; included by src/core.cpp:12)
+```
+
+| Category | Meaning |
+|----------|---------|
+| `orphan` | In no target, and not included by any file that is |
+| `inactive` | Only in a target under a condition that holds in none of the configured builds, or only included by such a file |
+| `included-only` | In no target, but reached through `#include`. This is normal for headers, so the terminal only counts them; `.cpp` files are listed |
+
+Orphans also show which targets they depend on. Their include path is unknown, so the headers are searched for next to the file, in the include directories of all targets and finally anywhere in the project. In the JSON export (`graph.uncaptured_files`), such matches are marked as `guessed` or `ambiguous`.
+
+The confidence of an orphan is high with configured builds, medium without them, and low if it may belong to a target whose sources are unknown or is passed to an unknown function such as `my_add_library()`. Projects that use such functions therefore need a configured build for a useful result. Without configured builds, conditions are not decided, so there are no `inactive` files. Version control and build directories are skipped.
+
 ## JSON format
 
 `--json FILE` writes the graph in the networkx node-link format, with one edge per pair of nodes. `schema_version` identifies the format.
@@ -224,7 +252,7 @@ With `--includes`, edges get the additional relation `header`, with origin `incl
 - List items that were added to a variable under a condition keep it when the variable is used later.
 - Simple generator expressions appear as `CONFIG:Debug`, `PLATFORM_ID:Windows`, `BUILD_INTERFACE`, `INSTALL_INTERFACE` or `LINK_ONLY`.
 
-Target nodes list their files in `sources` and their include directories in `include_dirs`. Each entry has the same fields as `evidence`, except that `path` replaces `relation`. `file_set` names the `FILE_SET`, if any. If `resolved` is `false`, `path` holds the original text because it could not be determined, for example for sources found with `file(GLOB)`. Configured builds add `defines` and the real paths.
+Target nodes list their files in `sources` and their include directories in `include_dirs`. Each entry has the same fields as `evidence`, except that `path` replaces `relation`. `file_set` names the `FILE_SET`, if any. If `resolved` is `false`, `path` holds the original text because it could not be determined, for example for sources collected by a function. Configured builds add `defines` and the real paths.
 
 **Changed in schema version 2** (version 1 had no `schema_version` field):
 
@@ -247,7 +275,7 @@ Target nodes list their files in `sources` and their include directories in `inc
 Without a configured build, the analysis is an approximation:
 
 - **Conditions:** they are recorded as text, not evaluated. All `if()`/`else()` branches are analyzed, so platform-specific dependencies appear together. Contradictory conditions are not detected, and a conditional `return()` is only reported as a warning.
-- **Variables:** only plain `set()`, `unset()` and `list(APPEND|PREPEND)` are evaluated. Values from `option()`, the environment, `string()`, `file()` or function results stay unknown. If several branches assign a variable with `set()`, only the last value is used.
+- **Variables:** only plain `set()`, `unset()`, `list(APPEND|PREPEND)` and `file(GLOB)` are evaluated. Values from `option()`, the environment, `string()`, other `file()` calls or function results stay unknown. If several branches assign a variable with `set()`, only the last value is used.
 - **Functions and macros:** their calls are not evaluated. Targets created inside wrapper functions such as `my_add_library()` are only detected with a [configured build](#configured-builds).
 - **Generator expressions:** only simple ones are supported, see [JSON format](#json-format). Others are reported as a warning.
 - **Ignored input:** linker flags, built-in CMake modules and the contents of fetched external packages are ignored.
@@ -284,6 +312,7 @@ The project has these source files:
 - `cmake_deps_model.py` contains the graph model shared by all modules: node kinds, relations, evidence and file IDs. Other modules import from it, never from `cmake_deps.py`.
 - `cmake_deps_build.py` reads configured build directories (trace and File API), `cmake_deps_presets.py` configures presets.
 - `cmake_deps_includes.py` scans `#include` lines, `cmake_deps_tlog.py` reads MSBuild logs and `cmake_deps_findings.py` compares both with the links.
+- `cmake_deps_uncaptured.py` finds files that belong to no target.
 - `cmake_deps_conditions.py` handles `if()` conditions and generator expressions.
 - `cmake_deps_sources.py` reads source files from the arguments of target commands.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.

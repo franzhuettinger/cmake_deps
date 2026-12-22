@@ -29,9 +29,9 @@ _CONFIDENCE = ("low", "medium", "high")
 # How sure each way of finding the owner is
 _OWNER_CONFIDENCE = {"source-list": "high", "package": "high", "include-path": "medium",
                      "directory": "low"}
-_COMPILED_SUFFIXES = frozenset({
+COMPILED_SUFFIXES = frozenset({
     ".c", ".cc", ".cpp", ".cxx", ".c++", ".m", ".mm", ".cu", ".ixx", ".cppm"})
-_HEADER_SUFFIXES = frozenset({
+HEADER_SUFFIXES = frozenset({
     ".h", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".ipp", ".tpp", ".txx", ".inc"})
 # Never searched in the include paths of unrelated targets
 _C_HEADERS = frozenset(f"{n}.h" for n in (
@@ -85,6 +85,7 @@ class Report:
     findings: List[Finding] = field(default_factory=list)
     unresolved: List[Unresolved] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    analysis: Optional[IncludeAnalysis] = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -126,11 +127,12 @@ class _Search:
     exact: bool
 
 
-class _IncludeAnalysis:
-    def __init__(self, g: nx.DiGraph, root: Path, builds: List[Build], tlog: bool):
+class IncludeAnalysis:
+    def __init__(self, g: nx.DiGraph, root: Path, builds: List[Build], tlog: bool, record: bool):
         self.g = g
         self.root = root
         self.builds = builds
+        self.record = record  # add `header` relations to the graph
         self.report = Report()
         self.names: Dict[str, str] = {}  # path key -> file ID
         self.targets = [n for n, d in g.nodes(data=True) if d["kind"] is Kind.TARGET
@@ -139,7 +141,8 @@ class _IncludeAnalysis:
         self.exists: Dict[str, bool] = {}
         self.owner_cache: Dict[str, Tuple[Tuple[str, ...], str]] = {}
         self.search_cache: Dict[Tuple[Tuple[str, ...], str], Optional[str]] = {}
-        self.included: Dict[str, Set[str]] = {}  # file -> headers it leads to, all configurations
+        # file -> headers it includes and the line, for all configurations
+        self.included: Dict[str, Dict[str, int]] = {}
         self.unresolved: Dict[Tuple[str, int], Unresolved] = {}
         self.canonical = {n: self._canonical(n) for n in g}
         self.reads: Dict[str, Reads] = {}
@@ -148,7 +151,7 @@ class _IncludeAnalysis:
         self._index_owners()
 
     # -- Paths ---------------------------------------------------------------- #
-    def _key(self, path: str) -> str:
+    def key(self, path: str) -> str:
         """Comparison key of an absolute path; remembers how it is written."""
         path = os.path.normpath(path)
         key = path_key(Path(path))
@@ -156,8 +159,29 @@ class _IncludeAnalysis:
             self.names[key] = file_id(Path(path), self.root)
         return key
 
+    def path(self, key: str) -> str:
+        """Absolute path of a key, spelled as it was first seen."""
+        return self.path_of_id(self.names[key])
+
+    def path_of_id(self, name: str) -> str:
+        return os.path.join(str(self.root), name)
+
+    @staticmethod
+    def key_of_text(path: str) -> str:
+        """A relative path in the notation of keys."""
+        return path_key(Path(path))
+
+    def include_dirs(self) -> Iterable[str]:
+        """Keys of all directories that some target exposes."""
+        return self.public_dirs
+
+    @staticmethod
+    def is_system_name(name: str) -> bool:
+        """Whether <name> looks like a header of the C or C++ standard library."""
+        return name in _C_HEADERS or "." not in name
+
     def _entry_key(self, entry: PathEntry) -> str:
-        return self._key(os.path.join(str(self.root), entry.path))
+        return self.key(self.path_of_id(entry.path))
 
     def _is_file(self, path: str) -> bool:
         if path not in self.exists:
@@ -186,20 +210,20 @@ class _IncludeAnalysis:
                 if entry.resolved:
                     self.listed.setdefault(self._entry_key(entry), set()).add(n)
             if d.get("defined_in"):
-                directory = self._key(os.path.dirname(os.path.join(str(self.root), d["defined_in"])))
+                directory = self.key(os.path.dirname(os.path.join(str(self.root), d["defined_in"])))
                 self.target_dirs.setdefault(directory, set()).add(n)
         for build in self.builds:
             for name, package in build.packages.items():
                 for _, directory in package.include_dirs:
-                    self.package_dirs.setdefault(self._key(str(directory)), set()).add(name)
+                    self.package_dirs.setdefault(self.key(str(directory)), set()).add(name)
         self.with_headers = {n for index in (self.public_dirs, self.package_dirs)
                              for names in index.values() for n in names}
         self.with_headers |= {n for n in self.targets for e in self.g.nodes[n].get("sources", ())
                               if e.visibility in ("PUBLIC", "INTERFACE")
-                              and Path(e.path).suffix.lower() in _HEADER_SUFFIXES}
-        self.build_dirs = {self._key(str(b.directory)) for b in self.builds} - {self._key(str(self.root))}
+                              and Path(e.path).suffix.lower() in HEADER_SUFFIXES}
+        self.build_dirs = {self.key(str(b.directory)) for b in self.builds} - {self.key(str(self.root))}
 
-    def _owners(self, header: str) -> Tuple[Tuple[str, ...], str]:
+    def owners(self, header: str) -> Tuple[Tuple[str, ...], str]:
         """Possible owners of a file and the method that found them."""
         if header not in self.owner_cache:
             self.owner_cache[header] = self._find_owners(header)
@@ -292,7 +316,7 @@ class _IncludeAnalysis:
         return [_Context(b.name, c, b.has_trace) for b in self.builds for c in b.configs]
 
     # -- Traversal ---------------------------------------------------------------- #
-    def _scan(self, key: str) -> List[Include]:
+    def scan(self, key: str) -> List[Include]:
         if key not in self.scans:
             try:
                 self.scans[key] = scan_includes(read_text(self.root / self.names[key]))
@@ -305,21 +329,20 @@ class _IncludeAnalysis:
         if include.quoted:
             path = os.path.join(os.path.dirname(str(self.root / self.names[file])), include.name)
             if self._is_file(path):
-                return [self._key(path)], "including-file"
+                return [self.key(path)], "including-file"
         cached = (search.dirs, include.name)
         if cached not in self.search_cache:
             self.search_cache[cached] = next(
-                (self._key(p) for p in (os.path.join(str(self.root), self.names[d], include.name)
+                (self.key(p) for p in (os.path.join(str(self.root), self.names[d], include.name)
                                         for d in search.dirs) if self._is_file(p)), None)
         found = self.search_cache[cached]
         if found:
             return [found], "include-path"
-        if search.exact or (not include.quoted and (
-                include.name in _C_HEADERS or "." not in include.name)):
+        if search.exact or (not include.quoted and self.is_system_name(include.name)):
             return [], ""
         # The include path is incomplete in static mode: look at what others expose.
         paths = [os.path.join(str(self.root), self.names[d], include.name) for d in self.public_dirs]
-        return sorted({self._key(p) for p in paths if self._is_file(p)}), "guessed"
+        return sorted({self.key(p) for p in paths if self._is_file(p)}), "guessed"
 
     def _collect(self, sources: Dict[str, List[str]], searches: Dict[str, _Search]) -> Dict[str, List[_Use]]:
         """Follow the includes of all targets; returns the uses per target."""
@@ -331,7 +354,7 @@ class _IncludeAnalysis:
         seen: Set[Tuple[str, str, bool]] = {(s[0], s[1], s[5]) for s in queue}
         while queue:
             target, file, chain, terms, source, muted = queue.popleft()
-            for include in self._scan(file):
+            for include in self.scan(file):
                 site = chain + (f"{self.names[file]}:{include.line}",)
                 if include.macro:
                     self._note_unresolved(file, include, "macro")
@@ -341,10 +364,11 @@ class _IncludeAnalysis:
                     if include.quoted:
                         self._note_unresolved(file, include, "not-found")
                     continue
-                self.included.setdefault(file, set()).update(headers)
-                owners, method = self._owners(headers[0])
+                for header in headers:
+                    self.included.setdefault(file, {}).setdefault(header, include.line)
+                owners, method = self.owners(headers[0])
                 if len(headers) > 1:
-                    owners = tuple(sorted({o for h in headers for o in self._owners(h)[0]}))
+                    owners = tuple(sorted({o for h in headers for o in self.owners(h)[0]}))
                 condition = terms + include.terms
                 own = not owners or target in owners
                 if not own and not muted:
@@ -417,8 +441,8 @@ class _IncludeAnalysis:
                     continue
                 if key not in self.names:
                     path = str(Path(path).resolve())  # restores upper and lower case on Windows
-                    key = self._key(path)
-                owners, method = self._owners(key)
+                    key = self.key(path)
+                owners, method = self.owners(key)
                 if owners and target not in owners:
                     known.add(key)
                     out.append(_Use(owners, method, (self.names[source],), source, key, (), "tlog"))
@@ -462,8 +486,8 @@ class _IncludeAnalysis:
     def _is_scanned(entry: PathEntry) -> bool:
         """Compiled files and the project's headers, but no listed SDK headers."""
         suffix = Path(entry.path).suffix.lower()
-        return entry.resolved and (suffix in _COMPILED_SUFFIXES or (
-            suffix in _HEADER_SUFFIXES and not os.path.isabs(entry.path)))
+        return entry.resolved and (suffix in COMPILED_SUFFIXES or (
+            suffix in HEADER_SUFFIXES and not os.path.isabs(entry.path)))
 
     def _classify(self, use: _Use, target: str, context: _Context,
                   links: Dict[str, Dict[str, _Link]], reach: Dict[str, Dict[str, Tuple[str, ...]]],
@@ -471,7 +495,7 @@ class _IncludeAnalysis:
         direct = links.get(target, {})
         if len(use.owners) == 1:
             owner = use.owners[0]
-            if owner in self.g:
+            if self.record and owner in self.g:
                 file, _, line = use.chain[-1].rpartition(":")
                 add_evidence(self.g, target, owner, Evidence(
                     "header", "", file or line, int(line) if file else 0,
@@ -576,13 +600,18 @@ def _add_once(items: list, item: object) -> None:
 
 
 def analyze_includes(g: nx.DiGraph, root: Path, builds: Iterable[Build] = (),
-                     tlog: bool = False) -> Report:
+                     tlog: bool = False, record: bool = True) -> Report:
     """Find includes that do not match the declared links.
 
     Adds a `header` relation to `g` for every header a target uses from
-    another one, and stores the findings in the graph attributes.
+    another one, and stores the findings in the graph attributes. Without
+    `record`, the graph stays as it is.
     """
-    report = _IncludeAnalysis(g, root, list(builds), tlog).run()
+    analysis = IncludeAnalysis(g, root, list(builds), tlog, record)
+    report = analysis.run()
+    report.analysis = analysis
+    if not record:
+        return report
     g.graph["findings"] = [asdict(f) for f in report.findings]
     g.graph["unresolved_includes"] = [asdict(u) for u in report.unresolved]
     return report

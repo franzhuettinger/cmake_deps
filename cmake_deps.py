@@ -16,7 +16,7 @@ the results of one, see cmake_deps_build):
     CPMAddPackage(), CPMFindPackage()
 
 Note: conditions are recorded as text but not evaluated, so all if()/else()
-branches appear in the result (over-approximation). Variables are only resolved from plain set() / list(APPEND|PREPEND) calls.
+branches appear in the result (over-approximation). Variables are only resolved from plain set(), list(APPEND|PREPEND) and file(GLOB) calls.
 
 Libraries:
   networkx   - graph, transitivity, cycles, JSON/DOT export
@@ -28,11 +28,12 @@ Install: uv tool install .   (or: pip install .)
 from __future__ import annotations
 
 import fnmatch
+import glob
 import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
@@ -48,7 +49,7 @@ from rich.tree import Tree
 from cmake_deps_build import Build, BuildError, load_build
 from cmake_deps_conditions import (ConditionStack, Terms, expand_genex, join_terms, merge_terms,
                                    split_items)
-from cmake_deps_findings import Report, analyze_includes
+from cmake_deps_findings import COMPILED_SUFFIXES, HEADER_SUFFIXES, Report, analyze_includes
 from cmake_deps_html import render_html
 from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, LIST_ATTRIBUTES, SCHEMA_VERSION,
                               DefineEntry, Evidence, Kind, PathEntry, activity_text, add_evidence,
@@ -56,6 +57,7 @@ from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, LIST_ATTRIBUTES, S
                               path_key, plain_graph, relation_subgraph, set_activity)
 from cmake_deps_presets import configure_preset
 from cmake_deps_sources import VISIBILITIES, definition_sources, target_sources_groups
+from cmake_deps_uncaptured import CATEGORIES, UncapturedFile, find_uncaptured
 
 try:  # Python >= 3.9
     from typing import Annotated
@@ -82,8 +84,12 @@ _TLL_VISIBILITY = {
 _TLL_CONFIG_KEYWORDS: dict[str, Terms] = {
     "debug": ("CONFIG:Debug",), "optimized": ("NOT CONFIG:Debug",), "general": ()}
 
+_FILE_SUFFIXES = COMPILED_SUFFIXES | HEADER_SUFFIXES
+
 # Evidence shown per finding in the terminal
 _MAX_EVIDENCE = 3
+# Files shown per category of --uncaptured
+_MAX_FILES = 20
 
 # A file is analyzed again for every other directory or condition it is
 # included from. The limit keeps nested conditional includes from exploding.
@@ -464,6 +470,8 @@ class Analyzer:
         self._parsed: dict[str, list[Command]] = {}
         self._line_terms: dict[Path, dict[int, Terms]] = {}
         self.builds: list[Build] = []
+        # C/C++ files in calls of unknown commands, mostly wrapper functions -> "file:line"
+        self.mentioned: dict[str, str] = {}
         self.warnings: list[str] = []
         self._ids: dict[str, str] = {}  # path_key() -> file ID as first seen
 
@@ -676,9 +684,15 @@ class Analyzer:
             if ctx.conditions.feed(cmd.name, cmd.args):
                 continue
             handler = getattr(self, f"_cmd_{cmd.name}", None)
+            args = [scope.expand(x) for x in cmd.args]
             if handler:
                 ctx.enter(cmd)
-                handler([scope.expand(x) for x in cmd.args], ctx)
+                handler(args, ctx)
+            else:
+                for item in _split_list(args):
+                    if os.path.splitext(item)[1].lower() in _FILE_SUFFIXES and "$" not in item:
+                        path = Path(os.path.normpath(source_dir / item))
+                        self.mentioned.setdefault(self._rel(path), f"{fid}:{cmd.line}")
         self._active.pop()
         for k, v in saved.items():
             scope.set(k, v)
@@ -780,6 +794,36 @@ class Analyzer:
             old = [v for v in ctx.scope.vars.get(a[1], "").split(";") if v]
             new = old + a[2:] if a[0] == "APPEND" else a[2:] + old
             self._assign(ctx, a[1], new, added=a[2:])
+
+    def _cmd_file(self, a: list[str], ctx: Context) -> None:
+        """file(GLOB ...) and file(GLOB_RECURSE ...); everything else is ignored."""
+        if len(a) < 3 or a[0] not in ("GLOB", "GLOB_RECURSE"):
+            return
+        name, items = a[1], _split_list(a[2:])
+        directories = a[0] == "GLOB"
+        relative = ""
+        patterns: list[str] = []
+        while items:
+            item = items.pop(0)
+            if item == "LIST_DIRECTORIES" and items:
+                directories = items.pop(0).upper() in ("TRUE", "ON", "YES", "1")
+            elif item == "RELATIVE" and items:
+                relative = items.pop(0)
+            elif item != "CONFIGURE_DEPENDS":
+                patterns.append(item)
+        if any(_VAR_RE.search(p) for p in patterns + [relative]):
+            return  # stays unknown
+        found: set[str] = set()
+        for pattern in patterns:
+            if not os.path.isabs(pattern):
+                pattern = os.path.join(glob.escape(str(ctx.source_dir)), pattern)
+            if a[0] == "GLOB_RECURSE":
+                pattern = os.path.join(os.path.dirname(pattern), "**", os.path.basename(pattern))
+            found.update(p for p in glob.iglob(pattern, recursive=True)
+                         if directories or not os.path.isdir(p))
+        values = sorted(Path(os.path.relpath(p, relative) if relative else p).as_posix()
+                        for p in found)
+        self._assign(ctx, name, values)
 
     def _cmd_project(self, a: list[str], ctx: Context) -> None:
         if a:
@@ -1220,6 +1264,31 @@ def print_findings(report: Report, target: Optional[str] = None) -> None:
                       f"({macros} with a macro), see the JSON export[/]")
 
 
+def print_uncaptured(files: list[UncapturedFile]) -> None:
+    """Files in no target. Headers are normally not listed in targets, so those
+    that are included are only counted."""
+    groups = {c: [f for f in files if f.category == c] for c in CATEGORIES}
+    console.print("Files in no target: " + ", ".join(f"{len(v)} {k}" for k, v in groups.items()))
+    for category, group in groups.items():
+        shown = [f for f in group if category != "included-only" or not f.is_header]
+        for f in shown[:_MAX_FILES]:
+            notes = [f"{f.confidence} confidence"]
+            if category == "inactive" and f.targets:
+                notes.append(", ".join(f.targets) + (f" if {f.condition}" if f.condition else ""))
+            elif f.targets:
+                notes.append(f"may belong to {', '.join(f.targets)}")
+            if f.mentioned_in:
+                notes.append(f"mentioned in {f.mentioned_in}")
+            if f.included_by:
+                notes.append(f"included by {f.included_by}")
+            if f.depends_on:
+                notes.append(f"depends on {', '.join(f.depends_on)}")
+            console.print(f"  [yellow]{category}: {escape(f.file)}[/] "
+                          f"[dim]({escape('; '.join(notes))})[/]", soft_wrap=True)
+        if len(shown) > _MAX_FILES:
+            console.print(f"  [dim]and {len(shown) - _MAX_FILES} more, see the JSON export[/]")
+
+
 def print_diagnostics(an: Analyzer, matches: Optional[set[str]] = None) -> None:
     """Cycles, unresolved names and warnings; `matches` limits the first two."""
     g = an.g
@@ -1339,6 +1408,12 @@ def main(
     tlog: Annotated[bool, typer.Option(
         "--tlog", help="Also check the includes against the tlog files of an MSBuild build "
                        "(implies --includes, needs --build-dir or --preset)")] = False,
+    uncaptured: Annotated[bool, typer.Option(
+        "--uncaptured", help="List C/C++ files that belong to no target and what they "
+                             "depend on")] = False,
+    exclude: Annotated[Optional[List[str]], typer.Option(
+        "--exclude", metavar="GLOB", help="Files or directories that --uncaptured ignores, "
+                                          "relative to SOURCE_DIR. Repeatable.")] = None,
     dot: Annotated[Optional[Path], typer.Option(
         "--dot", help="Export the graph as Graphviz DOT")] = None,
     json_out: Annotated[Optional[Path], typer.Option(
@@ -1362,6 +1437,9 @@ def main(
     if tlog and not (build_dir or preset):
         raise typer.BadParameter("--tlog needs --build-dir or --preset", param_hint="--tlog")
 
+    if exclude and not uncaptured:
+        raise typer.BadParameter("--exclude needs --uncaptured", param_hint="--exclude")
+
     try:
         builds = [load_build(d, source_dir) for d in build_dir or ()]
         for name in preset or ():
@@ -1373,9 +1451,14 @@ def main(
 
     an = Analyzer(source_dir, module_path).run(builds)
     g = an.g
-    report = analyze_includes(g, an.root, builds, tlog) if includes or tlog else None
-    if report:
+    report: Optional[Report] = None
+    lost: Optional[list[UncapturedFile]] = None
+    if includes or tlog or uncaptured:
+        report = analyze_includes(g, an.root, builds, tlog, record=includes or tlog)
         an.warnings += report.warnings
+        if uncaptured and report.analysis:
+            lost = find_uncaptured(report.analysis, exclude or (), an.mentioned)
+            g.graph["uncaptured_files"] = [asdict(f) for f in lost]
     top_id = an._rel(top.resolve())
     dedupe = not full
 
@@ -1400,8 +1483,10 @@ def main(
             print_target(g, target, depth, dedupe, matches)
         else:
             print_overview(g, depth, dedupe, matches)
-        if report:
+        if report and (includes or tlog):
             print_findings(report, target)
+        if lost is not None:
+            print_uncaptured(lost)
         print_diagnostics(an, matches)
 
     if html_out:

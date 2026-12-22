@@ -83,7 +83,6 @@ def test_target_include_directories(analyze):
 
 def test_unresolved_entries_are_marked(analyze):
     an = analyze({"CMakeLists.txt": """
-        file(GLOB SRC *.cpp)
         add_library(a ${SRC} $<TARGET_OBJECTS:o>)
         target_include_directories(a PUBLIC ${GEN_DIR}/inc)
         target_sources(${UNKNOWN} PRIVATE x.cpp)
