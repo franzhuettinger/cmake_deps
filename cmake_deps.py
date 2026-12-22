@@ -15,11 +15,18 @@ the results of one, see cmake_deps_build):
     pkg_search_module(), FetchContent_Declare(), ExternalProject_Add(),
     CPMAddPackage(), CPMFindPackage()
 
+Optional, each in its own module:
+  * --includes: headers used without linking their target (cmake_deps_findings)
+  * --uncaptured: files that belong to no target (cmake_deps_uncaptured)
+  * --check: exit code and baseline file for CI (cmake_deps_check)
+
 Note: conditions are recorded as text but not evaluated, so all if()/else()
-branches appear in the result (over-approximation). Variables are only resolved from plain set(), list(APPEND|PREPEND) and file(GLOB) calls.
+branches appear in the result (over-approximation).
+Variables are only resolved from plain set(), list(APPEND|PREPEND) and
+file(GLOB) calls.
 
 Libraries:
-  networkx   - graph, transitivity, cycles, JSON/DOT export
+  networkx   - graph, transitivity, cycles, JSON export
   rich       - tree/table output
   typer      - CLI
 

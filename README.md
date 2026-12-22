@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/franzhuettinger/cmake_deps/actions/workflows/tests.yml/badge.svg)](https://github.com/franzhuettinger/cmake_deps/actions/workflows/tests.yml)
 
-Show the dependencies of a CMake project as a tree: targets, link relationships, external packages and included files.
+Show the dependencies of a CMake project as a tree: targets, link relationships, external packages and included files. It also finds dependencies that are missing in the CMake files, such as headers used without linking their target.
 
 `cmake-deps` reads the `CMakeLists.txt` files directly (static analysis). You don't need a configure run, a build directory or a working toolchain, so it also works on projects you cannot build locally. If you have a build directory, it can [add what CMake actually did](#configured-builds).
 
@@ -24,7 +24,7 @@ Targets (roots = not linked by any other target)
 
 - Follows `add_subdirectory()` and `include()` recursively.
 - Finds targets and their links (`target_link_libraries()` with `PUBLIC`/`PRIVATE`/`INTERFACE`, `add_dependencies()`, aliases).
-- Finds external packages: `find_package()` (with version and components), `pkg_check_modules()`, `FetchContent_Declare()`, `ExternalProject_Add()` and CPM.
+- Finds external packages: `find_package()` (with version and components), `pkg_check_modules()`, `pkg_search_module()`, `FetchContent_Declare()`, `ExternalProject_Add()` and CPM.
 - Keeps every place that establishes a dependency, with file and line, even if two targets are related in several ways.
 - Shows the `if()` condition under which each dependency applies.
 - Optionally compares with configured builds: finds targets from wrapper functions and shows which presets and configurations a dependency is active in.
@@ -79,12 +79,12 @@ cmake-deps SOURCE_DIR [OPTIONS]
 | `--build-dir DIR` | Also read this configured build directory; runs nothing; repeatable ([details](#configured-builds)) |
 | `--preset NAME` | Configure this CMake preset and use the result; **runs the project's CMake code**; repeatable |
 | `--includes` | Scan `#include` lines and compare them with the links ([details](#include-analysis)) |
-| `--tlog` | Check the includes against the log files of an MSBuild build; implies `--includes` |
+| `--tlog` | Check the includes against the log files of an MSBuild build; implies `--includes`, needs `--build-dir` or `--preset` |
 | `--uncaptured` | List C/C++ files that belong to no target ([details](#files-in-no-target)) |
 | `--exclude GLOB` | Files or directories that `--uncaptured` ignores, relative to `SOURCE_DIR`; repeatable |
 | `--check` | Exit with code 3 if there are undeclared dependencies; implies `--includes` ([details](#checks-in-ci)) |
 | `--baseline FILE` | Known undeclared dependencies that `--check` accepts |
-| `--update-baseline` | Write the current undeclared dependencies to the `--baseline` file |
+| `--update-baseline` | Write the current undeclared dependencies to the `--baseline` file; implies `--includes` |
 | `-m`, `--module-path DIR` | Additional directory for `include()` modules; repeatable |
 | `--html FILE` | Write the interactive HTML tree ([details](#interactive-html-tree)) |
 | `--json FILE` | Write the complete graph as JSON ([format](#json-format)) |
@@ -102,6 +102,12 @@ cmake-deps ~/src/myproject -t myapp
 
 # Only what leads to zlib or Qt
 cmake-deps ~/src/myproject --dep zlib --dep Qt
+
+# Headers that are used without linking their target
+cmake-deps ~/src/myproject --includes
+
+# Compare two CMake presets (runs the project's CMake code)
+cmake-deps ~/src/myproject --preset debug --preset release
 
 # Interactive HTML tree, no terminal output (macOS: open it with `open`)
 cmake-deps ~/src/myproject --html deps.html -q && open deps.html
@@ -249,6 +255,8 @@ cmake-deps . --preset debug --check --baseline deps-baseline.json
 
 The baseline contains pairs of target names, no lines, so it stays valid when code moves. It also means that further includes between a known pair are accepted. Entries that are no longer found are listed but do not fail the check; run `--update-baseline` to remove them. Always use the same presets for both commands.
 
+- `--quiet` does not hide the result of the check.
+- With `--target`, only that target is checked. `--update-baseline` always writes all targets, so it cannot be combined with `--target` or `--check`.
 - All confidence levels count, except findings that `--tlog` refutes completely.
 - The result names the number of targets that were checked. Targets from wrapper functions are missing without a configured build, so a passed check only covers what the analysis could see.
 - Exit codes: 0 passed, 1 error (for example a failed configure run), 2 wrong usage or unreadable baseline, 3 undeclared dependencies.
@@ -300,7 +308,7 @@ Target nodes list their files in `sources` and their include directories in `inc
 - **Who uses this?** shows everything that depends on a node, directly or transitively, e.g. all targets affected by `ZLIB::ZLIB`.
 - Each dependency shows its condition. The details add the file and line that declare it.
 - With configured builds, a menu limits the page to one preset or configuration. Under "All configurations", dependencies that are active nowhere are faded.
-- With `--includes`, undeclared dependencies appear as thick red lines and `transitive-only` ones as orange lines. A checkbox hides them.
+- With `--includes`, undeclared dependencies appear as thick dashed red lines and `transitive-only` ones as orange lines. A checkbox hides them.
 - With `--includes` or `--uncaptured`, the **Findings** view lists all results with their `#include` chains.
 - Switch between the target graph and the file hierarchy. Cycles, unresolved names and warnings are listed in the header.
 
@@ -346,7 +354,7 @@ uv venv -p 3.13 && source .venv/bin/activate && uv pip install -e .
 
 Without installing anything, `uv run cmake_deps.py SOURCE_DIR` runs the script directly. Its dependencies are declared inline (PEP 723).
 
-Run the tests with `uv run pytest`. No CMake installation is needed: the tests use small CMake files in `tests/fixtures/` (one per syntax area, plus a sample project) and build further ones in temporary directories. GitHub Actions runs them on Linux for every supported Python version, and on macOS and Windows for selected ones.
+Run the tests with `uv run pytest`. Most tests need no CMake installation: they use small CMake files in `tests/fixtures/` (one per syntax area, plus a sample project) and build further ones in temporary directories. The tests that run a real CMake are skipped if it is not installed, and the test with a real MSBuild build only runs on Windows. GitHub Actions runs them on Linux for every supported Python version, and on macOS and Windows for selected ones.
 
 To measure test coverage, run `uv run pytest --cov`. Add `--cov-report=html` for a browsable report in `htmlcov/`. Each CI run shows the coverage table in its summary and attaches the HTML report as the `coverage-html` artifact.
 

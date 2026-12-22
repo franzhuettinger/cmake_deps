@@ -3,6 +3,8 @@ cmake_deps_html.py - Self-contained interactive HTML export for cmake_deps.
 
 The generated page embeds the dependency graph as JSON and renders a
 collapsible, mind-map style tree with plain JavaScript and inline SVG.
+A second view lists the findings, and a menu limits the page to one preset
+or configuration.
 It loads no external resources, so it works offline and behind proxies.
 """
 from __future__ import annotations
