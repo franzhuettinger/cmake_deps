@@ -1,6 +1,7 @@
 """Shared fixtures: build throwaway CMake projects and analyze them."""
 from __future__ import annotations
 
+import os
 import textwrap
 from pathlib import Path
 from typing import Callable, Dict
@@ -12,6 +13,16 @@ import cmake_deps
 from cmake_deps import Analyzer
 
 ProjectFiles = Dict[str, str]
+
+
+def pytest_runtest_logreport(report):
+    """Show failed tests as annotations in the pull request when run by GitHub Actions."""
+    if report.failed and os.environ.get("GITHUB_ACTIONS") == "true":
+        text = str(report.longrepr)[-3000:]
+        text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+        file, line, name = report.location
+        file = file.replace("\\", "/")
+        print(f"\n::error file={file},line={(line or 0) + 1},title={name}::{text}")
 
 
 def write_project(root: Path, files: ProjectFiles) -> Path:
