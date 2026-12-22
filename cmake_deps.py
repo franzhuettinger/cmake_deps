@@ -32,7 +32,6 @@ import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
@@ -45,6 +44,9 @@ from rich.table import Table
 from rich.tree import Tree
 
 from cmake_deps_html import render_html
+from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, SCHEMA_VERSION, Evidence, Kind,
+                              add_evidence, edge_description, edge_relations, edge_text, file_id,
+                              has_relation, path_key, plain_graph, relation_subgraph)
 
 try:  # Python >= 3.9
     from typing import Annotated
@@ -89,12 +91,6 @@ _FIND_PACKAGE_COMPONENT_KEYWORDS = {"COMPONENTS", "OPTIONAL_COMPONENTS", "REQUIR
 _PKG_CONFIG_KEYWORDS = {"REQUIRED", "QUIET", "IMPORTED_TARGET", "GLOBAL",
                         "NO_CMAKE_PATH", "NO_CMAKE_ENVIRONMENT_PATH"}
 _PKG_CONFIG_MODULE_RE = re.compile(r"^([^<>=]+?)\s*((?:[<>]=?|=).*)?$")
-
-# Edge relations
-LINK_RELATIONS = frozenset({"link", "build-order", "alias", "component"})
-PACKAGE_RELATIONS = frozenset({"find_package", "pkg-config", "FetchContent",
-                               "ExternalProject", "CPM"})
-FILE_RELATIONS = frozenset({"add_subdirectory", "include", "defines"}) | PACKAGE_RELATIONS
 
 
 # --------------------------------------------------------------------------- #
@@ -305,13 +301,6 @@ def _split_list(args: list[str]) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Analysis
 # --------------------------------------------------------------------------- #
-class Kind(str, Enum):
-    FILE = "file"
-    TARGET = "target"
-    PACKAGE = "package"
-    UNKNOWN = "unknown"  # referenced in target_link_libraries() but never defined
-
-
 @dataclass
 class Scope:
     """A CMake variable scope. add_subdirectory() creates a child, include() shares it."""
@@ -368,6 +357,7 @@ class Analyzer:
         self.g = nx.DiGraph()
         self.visited: set[Path] = set()
         self.warnings: list[str] = []
+        self._ids: dict[str, str] = {}  # path_key() -> file ID as first seen
 
     # -- Graph helpers ------------------------------------------------------ #
     def _add_node(self, name: str, kind: Kind, **attrs) -> None:
@@ -376,31 +366,33 @@ class Analyzer:
             return
         self.g.add_node(name, kind=kind, **attrs)
 
+    def _add_edge(self, u: str, v: str, relation: str, ctx: Context, visibility: str = "") -> None:
+        """Record that the command at `ctx` establishes `relation` between u and v."""
+        add_evidence(self.g, u, v, Evidence(relation, visibility, ctx.file_id, ctx.line))
+
     def _rel(self, p: Path) -> str:
-        try:
-            return str(p.relative_to(self.root))
-        except ValueError:
-            return str(p)
+        """Node ID of a file; spellings that differ only in case share one ID on Windows."""
+        return self._ids.setdefault(path_key(p), file_id(p, self.root))
 
     def _warn(self, ctx: Context, message: str) -> None:
         self.warnings.append(f"{ctx.file_id}:{ctx.line}: {message}")
 
     # -- Recursion ---------------------------------------------------------- #
     def run(self) -> Analyzer:
-        scope = Scope({"CMAKE_SOURCE_DIR": str(self.root),
-                       "PROJECT_SOURCE_DIR": str(self.root),
-                       "CMAKE_CURRENT_SOURCE_DIR": str(self.root)})
-        self._process(self.root / "CMakeLists.txt", scope, self.root, None, None)
+        root = self.root.as_posix()  # CMake uses '/' on every platform
+        scope = Scope({"CMAKE_SOURCE_DIR": root, "PROJECT_SOURCE_DIR": root,
+                       "CMAKE_CURRENT_SOURCE_DIR": root})
+        self._process(self.root / "CMakeLists.txt", scope, self.root)
         self._finalize()
         return self
 
     def _process(self, file: Path, scope: Scope, source_dir: Path,
-                 parent: Optional[str], relation: Optional[str]) -> None:
+                 parent: Optional[Context] = None, relation: str = "") -> None:
         file = file.resolve()
         fid = self._rel(file)
         self._add_node(fid, Kind.FILE)
         if parent:
-            self.g.add_edge(parent, fid, relation=relation)
+            self._add_edge(parent.file_id, fid, relation, parent)
         if file in self.visited:
             return
         self.visited.add(file)
@@ -417,8 +409,8 @@ class Analyzer:
         # CMAKE_CURRENT_LIST_* point to the file being processed and are
         # restored afterwards (matters for include(), which shares the scope).
         saved = {k: scope.vars.get(k) for k in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_LIST_FILE")}
-        scope.vars.update(CMAKE_CURRENT_LIST_DIR=str(file.parent),
-                          CMAKE_CURRENT_LIST_FILE=str(file))
+        scope.vars.update(CMAKE_CURRENT_LIST_DIR=file.parent.as_posix(),
+                          CMAKE_CURRENT_LIST_FILE=file.as_posix())
         ctx = Context(scope, fid, source_dir)
         for cmd in commands:
             handler = getattr(self, f"_cmd_{cmd.name}", None)
@@ -441,7 +433,10 @@ class Analyzer:
             if self.g.nodes.get(prefix, {}).get("kind") is Kind.PACKAGE \
                     and not self.g.has_edge(prefix, n):
                 d.setdefault("via", "component")
-                self.g.add_edge(prefix, n, relation="component")
+                # Derived from the name, so cite the places that use it.
+                for _, _, used in list(self.g.in_edges(n, data=True)):
+                    for e in used["evidence"]:
+                        add_evidence(self.g, prefix, n, Evidence("component", "", e.file, e.line))
 
     # -- Variables ---------------------------------------------------------- #
     def _cmd_set(self, a: list[str], ctx: Context) -> None:
@@ -472,7 +467,7 @@ class Analyzer:
 
     def _cmd_project(self, a: list[str], ctx: Context) -> None:
         if a:
-            src = str(ctx.source_dir)
+            src = ctx.source_dir.as_posix()
             ctx.scope.vars.update({"PROJECT_NAME": a[0], "PROJECT_SOURCE_DIR": src,
                                    f"{a[0]}_SOURCE_DIR": src})
             self.g.nodes[ctx.file_id]["project"] = a[0]
@@ -487,8 +482,8 @@ class Analyzer:
             self._warn(ctx, f"add_subdirectory({a[0]}) not found")
             return
         scope = ctx.scope.child()
-        scope.vars["CMAKE_CURRENT_SOURCE_DIR"] = str(sub)
-        self._process(lists, scope, sub, ctx.file_id, "add_subdirectory")
+        scope.vars["CMAKE_CURRENT_SOURCE_DIR"] = sub.as_posix()
+        self._process(lists, scope, sub, ctx, "add_subdirectory")
 
     def _cmd_include(self, a: list[str], ctx: Context) -> None:
         if not a:
@@ -503,7 +498,7 @@ class Analyzer:
         candidates.append(ctx.source_dir / name)
         for c in candidates:
             if c.is_file():
-                self._process(c, ctx.scope, ctx.source_dir, ctx.file_id, "include")
+                self._process(c, ctx.scope, ctx.source_dir, ctx, "include")
                 return
         # Unresolved module names are assumed to be built-in CMake modules
         # (FetchContent, GNUInstallDirs, ...) and are silently ignored.
@@ -517,10 +512,10 @@ class Analyzer:
         flags = [kw.lower() for kw in _TARGET_TYPES if kw in a[1:3]]
         kind = f"{ttype}:{','.join(flags)}" if flags else ttype
         self._add_node(a[0], Kind.TARGET, type=kind, defined_in=ctx.file_id)
-        self.g.add_edge(ctx.file_id, a[0], relation="defines")
+        self._add_edge(ctx.file_id, a[0], "defines", ctx)
         if aliased := _keyword_value(a, "ALIAS"):
             self._add_node(aliased, Kind.UNKNOWN)
-            self.g.add_edge(a[0], aliased, relation="alias")
+            self._add_edge(a[0], aliased, "alias", ctx)
 
     def _cmd_add_library(self, a: list[str], ctx: Context) -> None:
         self._define_target(a, ctx, "library")
@@ -548,7 +543,7 @@ class Analyzer:
                 if dep.startswith(("-", "$<")) or _VAR_RE.search(dep):
                     continue  # linker flags, generator expressions, unresolved variables
                 self._add_node(dep, Kind.UNKNOWN)
-                self.g.add_edge(tgt, dep, relation="link", visibility=visibility)
+                self._add_edge(tgt, dep, "link", ctx, visibility)
 
     def _cmd_add_dependencies(self, a: list[str], ctx: Context) -> None:
         if len(a) < 2 or _VAR_RE.search(a[0]):
@@ -558,16 +553,16 @@ class Analyzer:
             if _VAR_RE.search(dep):
                 continue
             self._add_node(dep, Kind.UNKNOWN)
-            self.g.add_edge(a[0], dep, relation="build-order")
+            self._add_edge(a[0], dep, "build-order", ctx)
 
     # -- External packages -------------------------------------------------- #
     def _add_package(self, name: str, ctx: Context, via: str, version: str = "") -> None:
         self._add_node(name, Kind.PACKAGE, via=via, version=version)
-        self.g.add_edge(ctx.file_id, name, relation=via)
+        self._add_edge(ctx.file_id, name, via, ctx)
 
-    def _add_component(self, package: str, component: str) -> None:
+    def _add_component(self, package: str, component: str, ctx: Context) -> None:
         self._add_node(component, Kind.PACKAGE, via="component")
-        self.g.add_edge(package, component, relation="component")
+        self._add_edge(package, component, "component", ctx)
 
     def _cmd_find_package(self, a: list[str], ctx: Context) -> None:
         if not a:
@@ -584,7 +579,7 @@ class Analyzer:
             elif item in _FIND_PACKAGE_KEYWORDS:
                 collecting = False
             elif collecting:
-                self._add_component(name, f"{name}::{item}")
+                self._add_component(name, f"{name}::{item}", ctx)
 
     def _cmd_pkg_check_modules(self, a: list[str], ctx: Context) -> None:
         if not a:
@@ -602,7 +597,7 @@ class Analyzer:
             imported = f"PkgConfig::{prefix}"
             self._add_node(imported, Kind.PACKAGE, via="imported-target")
             for module in modules:
-                self.g.add_edge(imported, module, relation="component")
+                self._add_edge(imported, module, "component", ctx)
 
     _cmd_pkg_search_module = _cmd_pkg_check_modules
 
@@ -650,11 +645,6 @@ def _parse_cpm_uri(uri: str) -> tuple[str, str]:
 # --------------------------------------------------------------------------- #
 # Graph queries
 # --------------------------------------------------------------------------- #
-def relation_subgraph(g: nx.DiGraph, relations: frozenset[str]) -> nx.DiGraph:
-    """View of g restricted to edges whose relation is in `relations`."""
-    return g.edge_subgraph((u, v) for u, v, r in g.edges(data="relation") if r in relations)
-
-
 def link_subgraph(g: nx.DiGraph) -> nx.DiGraph:
     """View of g restricted to target/package dependency edges."""
     return relation_subgraph(g, LINK_RELATIONS)
@@ -762,7 +752,7 @@ def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: in
 
     def children(node):
         return [s for s in sorted(g.successors(node))
-                if g.edges[node, s].get("relation") in relations
+                if has_relation(g.edges[node, s], relations)
                 and (keep is None or s in keep)]
 
     def rec(node, branch, path, depth):
@@ -771,8 +761,8 @@ def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: in
         expanded.add(node)
         for succ in children(node):
             text = _label(g, succ, succ in highlight)
-            if vis := g.edges[node, succ].get("visibility"):
-                text += f" [dim]({vis.lower()})[/]"
+            if note := edge_text(g.edges[node, succ], relations):
+                text += f" [dim]({note})[/]"
             if succ in path:
                 branch.add(text + " [red]⟲ cycle[/]")
             elif dedupe and succ in expanded and children(succ):
@@ -856,21 +846,14 @@ def print_diagnostics(an: Analyzer, matches: Optional[set[str]] = None) -> None:
         console.print(f"[dim yellow]⚠ {escape(w)}[/]")
 
 
-def _plain_graph(g: nx.DiGraph) -> nx.DiGraph:
-    """Copy of g with Enum attributes converted to plain strings."""
-    out = nx.DiGraph(g)
-    for _, d in out.nodes(data=True):
-        d["kind"] = d["kind"].value
-    return out
-
-
 def export_json(g: nx.DiGraph, path: Path) -> None:
-    data_graph = _plain_graph(g)
+    data_graph = plain_graph(g)
     try:
         data = json_graph.node_link_data(data_graph, edges="edges")  # networkx >= 3.4
     except TypeError:
         data = json_graph.node_link_data(data_graph, link="edges")
-    path.write_text(json.dumps(data, indent=2))
+    data = {"schema_version": SCHEMA_VERSION, **data}
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def _dot_quote(value: object) -> str:
@@ -890,7 +873,8 @@ def export_dot(g: nx.DiGraph, path: Path) -> None:
                  "shape": "note" if kind is Kind.FILE else "box"}
         lines.append(f"  {_dot_quote(n)} [{_dot_attrs(attrs)}];")
     for u, v, d in sorted(g.edges(data=True), key=lambda e: (e[0], e[1])):
-        attrs = {**d, "label": d.get("relation", "")}
+        attrs = {k: x for k, x in d.items() if k != "evidence"}
+        attrs["label"] = ", ".join(edge_relations(d))
         lines.append(f"  {_dot_quote(u)} -> {_dot_quote(v)} [{_dot_attrs(attrs)}];")
     lines.append("}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -904,7 +888,8 @@ def export_html(an: Analyzer, path: Path, top: str, patterns: Optional[list[str]
     nodes = [{"n": n, "k": d["kind"].value, "t": d.get("type") or d.get("via") or "",
               "v": d.get("version", ""), "f": d.get("defined_in", "")}
              for n, d in ((n, g.nodes[n]) for n in names)]
-    edges = [[idx[u], idx[v], d.get("relation", ""), (d.get("visibility") or "").lower()]
+    edges = [[idx[u], idx[v], edge_relations(d), d.get("visibility", "").lower(),
+              edge_description(d)]
              for u, v, d in g.edges(data=True)]
     data = {
         "title": g.nodes[top].get("project") or an.root.name,
@@ -958,6 +943,11 @@ def main(
         "--quiet", "-q", help="Skip the terminal tree and diagnostics (useful with exports)")] = False,
 ) -> None:
     """Analyze SOURCE_DIR recursively and show its dependency graph."""
+    # Redirected output on Windows often uses a legacy code page without
+    # characters such as "→"; print "?" instead of failing.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+
     top = source_dir / "CMakeLists.txt"
     if not top.is_file():
         raise typer.BadParameter(f"No CMakeLists.txt in {source_dir}", param_hint="SOURCE_DIR")

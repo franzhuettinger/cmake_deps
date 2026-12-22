@@ -1,0 +1,149 @@
+"""
+cmake_deps_model.py - Shared graph model of cmake_deps.
+
+The graph is a networkx DiGraph with one edge per node pair. Each edge holds
+a list of `Evidence`: every place that establishes a relation between the two
+nodes. `relation` and `visibility` on the edge summarize that list.
+
+Other modules import from here, never from cmake_deps: that file also runs
+as a script, where importing it again would create a second copy of it.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from enum import Enum
+from pathlib import PurePath, PureWindowsPath
+from typing import Dict, FrozenSet, List
+
+import networkx as nx
+
+# Version of the JSON export. 1: relation/visibility only (no version field).
+# 2: adds `schema_version` and `evidence`; see "JSON format" in the README.
+SCHEMA_VERSION = 2
+
+
+class Kind(str, Enum):
+    FILE = "file"
+    TARGET = "target"
+    PACKAGE = "package"
+    UNKNOWN = "unknown"  # referenced in target_link_libraries() but never defined
+
+
+# Edge relations
+LINK_RELATIONS = frozenset({"link", "build-order", "alias", "component"})
+PACKAGE_RELATIONS = frozenset({"find_package", "pkg-config", "FetchContent",
+                               "ExternalProject", "CPM"})
+FILE_RELATIONS = frozenset({"add_subdirectory", "include", "defines"}) | PACKAGE_RELATIONS
+
+# Where a piece of evidence comes from
+ORIGINS = ("static", "trace", "fileapi", "include-scan", "tlog")
+
+# Order in which relations and visibilities are listed; the first one present
+# becomes the summary of an edge.
+_RELATION_ORDER = ("link", "alias", "component", "build-order", "defines",
+                   "add_subdirectory", "include", *sorted(PACKAGE_RELATIONS))
+_VISIBILITY_ORDER = ("PUBLIC", "INTERFACE", "PRIVATE", "")
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One place that establishes a relation between two nodes.
+
+    Empty strings mean "not known" or "not restricted"; `line` 0 is unknown.
+    """
+    relation: str
+    visibility: str = ""  # PUBLIC, PRIVATE, INTERFACE
+    file: str = ""        # file ID, see file_id()
+    line: int = 0
+    condition: str = ""   # CMake condition under which it applies
+    preset: str = ""
+    config: str = ""
+    origin: str = "static"
+
+    def __post_init__(self) -> None:
+        if self.origin not in ORIGINS:
+            raise ValueError(f"unknown origin {self.origin!r}")
+
+
+def _rank(order: tuple, value: str) -> int:
+    return order.index(value) if value in order else len(order)
+
+
+def add_evidence(g: nx.DiGraph, u: str, v: str, evidence: Evidence) -> None:
+    """Add `evidence` to the edge u -> v (created if needed) and update its summary."""
+    if not g.has_edge(u, v):
+        g.add_edge(u, v, evidence=[])
+    d = g.edges[u, v]
+    if evidence in d["evidence"]:
+        return
+    d["evidence"].append(evidence)
+    d["relation"] = edge_relations(d)[0]
+    visibilities = edge_visibilities(d)
+    if visibilities:
+        d["visibility"] = visibilities[0]
+
+
+def edge_relations(d: dict) -> List[str]:
+    """Distinct relations of an edge, most important first."""
+    found = {e.relation for e in d.get("evidence", ())} or {d["relation"]}
+    return sorted(found, key=lambda r: (_rank(_RELATION_ORDER, r), r))
+
+
+def edge_visibilities(d: dict) -> List[str]:
+    """Distinct link visibilities of an edge, widest first."""
+    found = {e.visibility for e in d.get("evidence", ())} or {d.get("visibility", "")}
+    return sorted(found - {""}, key=lambda x: _rank(_VISIBILITY_ORDER, x))
+
+
+def has_relation(d: dict, relations: FrozenSet[str]) -> bool:
+    return not relations.isdisjoint(edge_relations(d))
+
+
+def edge_text(d: dict, relations: FrozenSet[str]) -> str:
+    """Short note for a tree branch, e.g. 'public, private, build-order'.
+
+    A lone relation without visibility needs no note and yields ''.
+    """
+    shown = [r for r in edge_relations(d) if r in relations]
+    visibilities = [v.lower() for v in edge_visibilities(d)] if "link" in shown else []
+    others = [r for r in shown if r != "link" or not visibilities]
+    return ", ".join(visibilities + (others if len(shown) > 1 else []))
+
+
+def edge_description(d: dict) -> str:
+    """All relations spelled out, e.g. 'link (public, private), build-order'."""
+    visibilities = ", ".join(v.lower() for v in edge_visibilities(d))
+    return ", ".join(f"{r} ({visibilities})" if r == "link" and visibilities else r
+                     for r in edge_relations(d))
+
+
+def relation_subgraph(g: nx.DiGraph, relations: FrozenSet[str]) -> nx.DiGraph:
+    """View of g restricted to edges that have one of `relations`."""
+    return g.edge_subgraph((u, v) for u, v, d in g.edges(data=True) if has_relation(d, relations))
+
+
+def plain_graph(g: nx.DiGraph) -> nx.DiGraph:
+    """Copy of g that only holds JSON-compatible attribute values."""
+    out = nx.DiGraph()
+    for n, d in g.nodes(data=True):
+        out.add_node(n, **{**d, "kind": d["kind"].value})
+    for u, v, d in g.edges(data=True):
+        evidence: List[Dict] = [asdict(e) for e in d.get("evidence", ())]
+        out.add_edge(u, v, **{**d, "evidence": evidence})
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Paths
+# --------------------------------------------------------------------------- #
+def file_id(path: PurePath, root: PurePath) -> str:
+    """Node ID of a file: relative to `root` if possible, always with '/'."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def path_key(path: PurePath) -> str:
+    """Key for comparing paths; Windows paths compare case-insensitively."""
+    return str(path).lower() if isinstance(path, PureWindowsPath) else str(path)

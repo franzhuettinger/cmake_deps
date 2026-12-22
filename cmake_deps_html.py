@@ -139,10 +139,12 @@ svg text { font: 13px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-
 const D = JSON.parse(document.getElementById("cmake-deps-data").textContent);
 const N = D.nodes;                      // [{n: name, k: kind, t: type/via, v: version, f: defined in}]
 const OUT = N.map(() => []), IN = N.map(() => []);
-for (const [u, v, r, vis] of D.edges) {
-  OUT[u].push({ to: v, r, vis });
-  IN[v].push({ to: u, r, vis });
+// Edge rows: [from, to, [relations], widest visibility, description]
+for (const [u, v, rs, vis, text] of D.edges) {
+  OUT[u].push({ to: v, rs, vis, text });
+  IN[v].push({ to: u, rs, vis, text });
 }
+const has = (e, rels) => e.rs.some(r => rels.has(r));
 const byName = (a, b) => N[a.to].n.localeCompare(N[b.to].n);
 OUT.forEach(l => l.sort(byName));
 IN.forEach(l => l.sort(byName));
@@ -199,13 +201,13 @@ function computeContext() {
     const stack = [...matches];
     while (stack.length) {
       for (const e of IN[stack.pop()]) {
-        if (R.has(e.r) && !keep.has(e.to)) { keep.add(e.to); stack.push(e.to); }
+        if (has(e, R) && !keep.has(e.to)) { keep.add(e.to); stack.push(e.to); }
       }
     }
   }
   return { R, matches, keep };
 }
-const kids = i => (S.reverse ? IN : OUT)[i].filter(e => C.R.has(e.r) && (!C.keep || C.keep.has(e.to)));
+const kids = i => (S.reverse ? IN : OUT)[i].filter(e => has(e, C.R) && (!C.keep || C.keep.has(e.to)));
 
 // ---- Tree construction --------------------------------------------------------
 function buildForest() {
@@ -283,7 +285,7 @@ function render() {
     }
     const hit = C.matches && C.matches.has(n.id);
     const dot = n.nkids && !n.cycle ? (n.open ? "open" : "closed") : "leaf";
-    const tip = n.edge ? `${n.edge.r}${n.edge.vis ? " (" + n.edge.vis + ")" : ""}` : "root";
+    const tip = n.edge ? n.edge.text : "root";
     nodes += `<g class="node k-${kind}${hit ? " hit" : ""}" data-key="${n.key}"><title>${esc(N[n.id].n)} – ${esc(tip)}</title>`;
     if (hit) nodes += `<rect class="hitbg" x="${x + TX - 4}" y="${y - 11}" width="${l.w + 8}" height="22" rx="4"/>`;
     if (n.id === S.selected) nodes += `<rect class="selbg" x="${x - DOT - 4}" y="${y - 12}" width="${l.w + TX + DOT + 12}" height="24" rx="5"/>`;
@@ -321,7 +323,7 @@ function renderChrome() {
 function edgeList(list, empty) {
   if (!list.length) return `<p class="muted">${empty}</p>`;
   return "<ul>" + list.map(e => `<li class="k-${N[e.to].k}"><a href="#" data-id="${e.to}">${esc(N[e.to].n)}</a>
-    <span class="muted">${esc(e.r)}${e.vis ? " · " + esc(e.vis) : ""}</span></li>`).join("") + "</ul>";
+    <span class="muted">${esc(e.text)}</span></li>`).join("") + "</ul>";
 }
 
 function renderPanel() {
@@ -349,7 +351,7 @@ function renderPanel() {
     return;
   }
   const i = S.selected, x = N[i];
-  const outs = OUT[i].filter(e => C.R.has(e.r)), ins = IN[i].filter(e => C.R.has(e.r));
+  const outs = OUT[i].filter(e => has(e, C.R)), ins = IN[i].filter(e => has(e, C.R));
   p.innerHTML = `<h2 class="k-${x.k}">${esc(x.n)}</h2>
     <div class="muted">${esc([x.k, x.t, x.v].filter(Boolean).join(" · "))}</div>
     ${x.f ? `<div class="muted">defined in ${esc(x.f)}</div>` : ""}

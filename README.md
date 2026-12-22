@@ -25,6 +25,7 @@ Targets (roots = not linked by any other target)
 - Follows `add_subdirectory()` and `include()` recursively.
 - Finds targets and their links (`target_link_libraries()` with `PUBLIC`/`PRIVATE`/`INTERFACE`, `add_dependencies()`, aliases).
 - Finds external packages: `find_package()` (with version and components), `pkg_check_modules()`, `FetchContent_Declare()`, `ExternalProject_Add()` and CPM.
+- Keeps every place that establishes a dependency, with file and line, even if two targets are related in several ways.
 - Detects cycles and lists unresolved names such as system libraries.
 - `--dep zlib` cuts the output down to the parts that lead to specific dependencies, which matters in large projects.
 - Exports an **interactive HTML tree** that needs no extra tools, as well as JSON and Graphviz DOT.
@@ -72,7 +73,7 @@ cmake-deps SOURCE_DIR [OPTIONS]
 | `--full` | Expand subtrees again that were already shown |
 | `-m`, `--module-path DIR` | Additional directory for `include()` modules; repeatable |
 | `--html FILE` | Write the interactive HTML tree ([details](#interactive-html-tree)) |
-| `--json FILE` | Write the complete graph as JSON (networkx node-link format) |
+| `--json FILE` | Write the complete graph as JSON ([format](#json-format)) |
 | `--dot FILE` | Write the complete graph as Graphviz DOT |
 | `-q`, `--quiet` | Skip the terminal output, e.g. when only exporting |
 
@@ -99,6 +100,8 @@ cmake-deps ~/src/myproject --dot deps.dot -q && dot -Tsvg deps.dot -o deps.svg
 
 The default mode shows one tree per root target (a target that no other target links to) and a table of external packages. All modes then list cycles, unresolved names and warnings, such as an `add_subdirectory()` whose directory is missing.
 
+The note in parentheses lists how a dependency is declared. `(public, private, build-order)` means that it is linked with different visibilities in different places and also appears in `add_dependencies()`.
+
 Colors: green for targets, magenta for external packages and components, yellow for names that are referenced but not defined, cyan for CMake files. A dependency that appears more than once is expanded only the first time; later occurrences are marked `… (shown above)`. Use `--full` to expand every occurrence.
 
 ## Filtering by dependency
@@ -112,6 +115,28 @@ In large projects even `--depth 1` can print hundreds of lines. `--dep PATTERN` 
 - If nothing matches, `cmake-deps` says so and exits with status 1.
 
 Exports always contain the complete graph. For `--html`, `--dep` sets the initial filter, which you can change in the page.
+
+## JSON format
+
+`--json FILE` writes the graph in the networkx node-link format, with one edge per pair of nodes. `schema_version` identifies the format.
+
+```json
+{
+  "source": "a", "target": "b", "relation": "link", "visibility": "PUBLIC",
+  "evidence": [
+    {"relation": "link", "visibility": "PUBLIC", "file": "CMakeLists.txt", "line": 3,
+     "condition": "", "preset": "", "config": "", "origin": "static"}
+  ]
+}
+```
+
+`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. `condition`, `preset` and `config` are reserved and still empty. File IDs always use `/`, on Windows too.
+
+**Changed in schema version 2** (version 1 had no `schema_version` field):
+
+- `schema_version` and `evidence` are new.
+- `relation` and `visibility` used to hold whatever was found last, so a link could be reported as `build-order`. They are now the summary described above.
+- On Windows, file IDs used to contain backslashes.
 
 ## Interactive HTML tree
 
@@ -142,13 +167,14 @@ uv venv -p 3.13 && source .venv/bin/activate && uv pip install -e .
 
 Without installing anything, `uv run cmake_deps.py SOURCE_DIR` runs the script directly. Its dependencies are declared inline (PEP 723).
 
-Run the tests with `uv run pytest`. No CMake installation is needed: the tests use small CMake files in `tests/fixtures/` (one per syntax area, plus a sample project) and build further ones in temporary directories. GitHub Actions runs them on Linux and macOS for every supported Python version.
+Run the tests with `uv run pytest`. No CMake installation is needed: the tests use small CMake files in `tests/fixtures/` (one per syntax area, plus a sample project) and build further ones in temporary directories. GitHub Actions runs them on Linux for every supported Python version, and on macOS and Windows for selected ones.
 
 To measure test coverage, run `uv run pytest --cov`. Add `--cov-report=html` for a browsable report in `htmlcov/`. Each CI run shows the coverage table in its summary and attaches the HTML report as the `coverage-html` artifact.
 
-The project has two source files:
+The project has three source files:
 
 - `cmake_deps.py` contains a small CMake tokenizer, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
+- `cmake_deps_model.py` contains the graph model shared by all modules: node kinds, relations, evidence and file IDs. Other modules import from it, never from `cmake_deps.py`.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.
 
 Tests live in `tests/`. A new command handler should come with a test in `tests/test_analyzer.py`.
