@@ -108,7 +108,7 @@ def test_json_has_schema_version_and_evidence(project, tmp_path):
     assert edge["evidence"][1] == {
         "relation": "link", "visibility": "PRIVATE", "file": "CMakeLists.txt", "line": 5,
         "condition": edge["evidence"][1]["condition"], "preset": "", "config": "",
-        "origin": "static"}
+        "origin": "static", "via": ""}
     assert len(edge["evidence"]) == 3
 
 

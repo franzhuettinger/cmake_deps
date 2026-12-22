@@ -6,7 +6,8 @@
 """
 cmake_deps.py - Recursively determine the dependencies of a CMake project.
 
-Static analysis (no configure run required):
+Static analysis (no configure run required, --build-dir and --preset add
+the results of one, see cmake_deps_build):
   * follows add_subdirectory() and include() recursively
   * collects targets (add_library / add_executable / add_custom_target)
   * collects target_link_libraries() and add_dependencies()
@@ -44,13 +45,15 @@ from rich.markup import escape
 from rich.table import Table
 from rich.tree import Tree
 
+from cmake_deps_build import Build, BuildError, load_build
 from cmake_deps_conditions import (ConditionStack, Terms, expand_genex, join_terms, merge_terms,
                                    split_items)
 from cmake_deps_html import render_html
-from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, PATH_ATTRIBUTES, SCHEMA_VERSION,
-                              Evidence, Kind, PathEntry, add_evidence, edge_description,
-                              edge_relations, edge_text, file_id, has_relation, path_key,
-                              plain_graph, relation_subgraph)
+from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, LIST_ATTRIBUTES, SCHEMA_VERSION,
+                              DefineEntry, Evidence, Kind, PathEntry, activity_text, add_evidence,
+                              edge_description, edge_relations, edge_text, file_id, has_relation,
+                              path_key, plain_graph, relation_subgraph, set_activity)
+from cmake_deps_presets import configure_preset
 from cmake_deps_sources import VISIBILITIES, definition_sources, target_sources_groups
 
 try:  # Python >= 3.9
@@ -295,6 +298,27 @@ def iter_commands(path: Path) -> Iterator[Command]:
     return parse_commands(path.read_text(encoding="utf-8", errors="replace"), path)
 
 
+def _conditions_by_line(text: str) -> dict[int, Terms]:
+    """Condition of the command that starts at each line, unconditional ones omitted.
+
+    The body of a function starts without a condition: what surrounds its
+    definition does not hold for its calls.
+    """
+    stacks = [ConditionStack()]
+    ends: list[str] = []
+    out: dict[int, Terms] = {}
+    for name, args, line in _Tokenizer(text).commands():
+        if ends and name == ends[-1]:
+            ends.pop()
+            stacks.pop()
+        elif not stacks[-1].feed(name, args) and stacks[-1].terms:
+            out[line] = stacks[-1].terms
+        if name in _DEFINITION_END:
+            ends.append(_DEFINITION_END[name])
+            stacks.append(ConditionStack())
+    return out
+
+
 def _keyword_value(args: list[str], keyword: str) -> str:
     """Value following `keyword` in an argument list, or ''."""
     try:
@@ -380,6 +404,21 @@ class Context:
     # About the current command: variables it uses and conditions of their items
     variables: frozenset[str] = frozenset()
     items: ItemConditions = field(default_factory=dict)
+    # Set while commands of a configured build are replayed
+    build: Optional[Build] = None
+    via: str = ""
+
+    def applies(self, terms: Terms) -> Iterator[dict[str, str]]:
+        """Evidence fields that say when the command holds under additional `terms`."""
+        if self.build is None:
+            yield {"condition": join_terms(merge_terms(self.terms, terms))}
+            return
+        decided = self.build.evaluate(terms)
+        if decided:
+            condition = join_terms(merge_terms(self.terms, decided[0]))
+            for config in decided[1]:
+                yield {"condition": condition, "preset": self.build.name, "config": config,
+                       "origin": "trace"}
 
     @property
     def terms(self) -> Terms:
@@ -415,6 +454,8 @@ class Analyzer:
         self._contexts: dict[str, list[tuple[Path, frozenset[str]]]] = {}
         self._active: list[str] = []  # files being processed, outermost first
         self._parsed: dict[str, list[Command]] = {}
+        self._line_terms: dict[Path, dict[int, Terms]] = {}
+        self.builds: list[Build] = []
         self.warnings: list[str] = []
         self._ids: dict[str, str] = {}  # path_key() -> file ID as first seen
 
@@ -431,8 +472,9 @@ class Analyzer:
 
         `terms` restrict the edge further than the command itself.
         """
-        condition = join_terms(merge_terms(ctx.terms, terms))
-        add_evidence(self.g, u, v, Evidence(relation, visibility, ctx.file_id, ctx.line, condition))
+        for when in ctx.applies(terms):
+            add_evidence(self.g, u, v, Evidence(relation, visibility, ctx.file_id, ctx.line,
+                                                via=ctx.via, **when))
 
     def _resolve(self, item: str, ctx: Context) -> Iterator[tuple[str, Terms, bool]]:
         """Values of one argument item as (value, conditions, resolved).
@@ -440,7 +482,7 @@ class Analyzer:
         Unsupported generator expressions are reported and yielded unresolved.
         """
         expanded = expand_genex(item)
-        if expanded is None:
+        if expanded is None and (ctx.build is None or not self._has_warning(ctx)):
             self._warn(ctx, f"generator expression not evaluated: {item}")
         for alternative in ctx.items.get(item, ALWAYS):
             if expanded is None:
@@ -459,9 +501,8 @@ class Analyzer:
                     continue  # relative to the installation, not to the sources
                 path = self._rel(Path(os.path.normpath(ctx.source_dir / value))) \
                     if resolved else value
-                new.append(PathEntry(path, visibility, ctx.file_id, ctx.line,
-                                     join_terms(merge_terms(ctx.terms, terms)),
-                                     file_set=file_set, resolved=resolved))
+                new += [PathEntry(path, visibility, ctx.file_id, ctx.line, file_set=file_set,
+                                  resolved=resolved, **when) for when in ctx.applies(terms)]
         entries = self.g.nodes[target].setdefault(attribute, [])
         new = [e for e in dict.fromkeys(new) if e not in entries]
         at = 0 if front else len(entries)
@@ -474,18 +515,117 @@ class Analyzer:
     def _warn(self, ctx: Context, message: str) -> None:
         self._warn_once(f"{ctx.file_id}:{ctx.line}: {message}")
 
+    def _has_warning(self, ctx: Context) -> bool:
+        return any(w.startswith(f"{ctx.file_id}:{ctx.line}: ") for w in self.warnings)
+
     def _warn_once(self, text: str) -> None:
         if text not in self.warnings:  # files can be analyzed several times
             self.warnings.append(text)
 
     # -- Recursion ---------------------------------------------------------- #
-    def run(self) -> Analyzer:
+    def run(self, builds: Iterable[Build] = ()) -> Analyzer:
+        """Analyze the project; `builds` add what is known from configured builds."""
         root = self.root.as_posix()  # CMake uses '/' on every platform
         scope = Scope({"CMAKE_SOURCE_DIR": root, "PROJECT_SOURCE_DIR": root,
                        "CMAKE_CURRENT_SOURCE_DIR": root})
         self._process(self.root / "CMakeLists.txt", scope, self.root)
+        for build in builds:
+            self._add_build(build)
         self._finalize()
+        if self.builds:
+            self._describe_builds()
         return self
+
+    # -- Configured builds -------------------------------------------------- #
+    def _add_build(self, build: Build) -> None:
+        """Merge the trace and the File API data of a build into the graph."""
+        self.builds.append(build)
+        for text in build.warnings:
+            self._warn_once(f"{build.name}: {text}")
+        for inclusion in build.inclusions:
+            ctx = self._replay_context(build, inclusion.site, inclusion.callers)
+            fid = self._rel(inclusion.file)
+            self._add_node(fid, Kind.FILE)
+            self._add_edge(ctx.file_id, fid, inclusion.relation, ctx)
+        for cmd in build.commands:
+            ctx = self._replay_context(build, cmd.site, cmd.callers)
+            ctx.source_dir = cmd.source_dir
+            if cmd.origin != cmd.site:
+                ctx.via = f"{self._rel(cmd.origin[0])}:{cmd.origin[1]}"
+            getattr(self, f"_cmd_{cmd.name}")(list(cmd.args), ctx)
+        self._add_file_api(build)
+
+    def _replay_context(self, build: Build, site: tuple[Path, int],
+                        callers: Iterable[tuple[Path, int]]) -> Context:
+        """Context of a traced command. CMake does not trace else(), so the
+        condition comes from the files on the call stack."""
+        file, line = site
+        fid = self._rel(file)
+        self._add_node(fid, Kind.FILE)
+        terms = merge_terms(*(self._terms_at(f, n) for f, n in callers))
+        return Context(Scope(), fid, file.parent, line, ConditionStack(terms), build=build)
+
+    def _terms_at(self, file: Path, line: int) -> Terms:
+        if file not in self._line_terms:
+            try:
+                text = file.read_text(encoding="utf-8", errors="replace")
+                self._line_terms[file] = _conditions_by_line(text)
+            except (OSError, CMakeSyntaxError):
+                self._line_terms[file] = {}
+        return self._line_terms[file].get(line, ())
+
+    def _add_file_api(self, build: Build) -> None:
+        for target in build.targets:
+            fid, line = self._site_fields(target.site)
+            known = self.g.nodes.get(target.name, {}).get("kind")
+            if known is not Kind.TARGET:
+                if build.has_trace or known not in (None, Kind.UNKNOWN):
+                    continue  # created by a generator or a package, not by the project
+                self._add_node(target.name, Kind.TARGET, type=target.type, defined_in=fid)
+            if fid:
+                self._add_node(fid, Kind.FILE)
+                for config in [""] if target.configs == build.configs else target.configs:
+                    add_evidence(self.g, fid, target.name, Evidence(
+                        "defines", "", fid, line, preset=build.name, config=config,
+                        origin="fileapi"))
+            node = self.g.nodes[target.name]
+            for attribute, items in (("sources", target.sources),
+                                     ("include_dirs", target.include_dirs)):
+                node.setdefault(attribute, []).extend(
+                    PathEntry(self._rel(Path(i.value)), "", *self._site_fields(i.site),
+                              preset=build.name, config=i.config, origin="fileapi") for i in items)
+            if target.defines:
+                node.setdefault("defines", []).extend(
+                    DefineEntry(i.value, *self._site_fields(i.site), preset=build.name,
+                                config=i.config) for i in target.defines)
+
+    def _site_fields(self, site: Optional[tuple[Path, int]]) -> tuple[str, int]:
+        return (self._rel(site[0]), site[1]) if site else ("", 0)
+
+    def _describe_builds(self) -> None:
+        """Package versions, examined configurations and where each edge is active."""
+        found: dict[str, list[str]] = {}
+        for build in self.builds:
+            for name, package in build.packages.items():
+                node = self.g.nodes.get(name)
+                if node is None or node["kind"] is not Kind.PACKAGE:
+                    continue
+                if package.conan:
+                    node["via"] = "conan"
+                if package.version and package.version not in found.setdefault(name, []):
+                    found[name].append(package.version)
+                    node["version"] = ", ".join(found[name])
+                for config, directory in package.include_dirs:
+                    entry = PathEntry(self._rel(directory), "INTERFACE", preset=build.name,
+                                      config=config, origin="trace")
+                    node.setdefault("include_dirs", []).append(entry)
+        self.g.graph["configurations"] = [
+            {"name": b.name, "build_dir": file_id(b.directory, self.root), "configs": b.configs,
+             "system": b.system, "trace": b.has_trace, "file_api": b.has_reply}
+            for b in self.builds]
+        traced = {b.name: b.configs for b in self.builds if b.has_trace}
+        if traced:
+            set_activity(self.g, traced)
 
     def _process(self, file: Path, scope: Scope, source_dir: Path,
                  parent: Optional[Context] = None, relation: str = "") -> None:
@@ -710,7 +850,7 @@ class Analyzer:
         if item.startswith("-"):
             return  # linker flag
         for dep, dep_terms, resolved in self._resolve(item, ctx):
-            if resolved and not dep.startswith("-"):
+            if resolved and not dep.startswith("-") and any(ctx.applies(dep_terms)):
                 self._add_node(dep, Kind.UNKNOWN)
                 self._add_edge(target, dep, relation, ctx, visibility, merge_terms(terms, dep_terms))
 
@@ -926,7 +1066,7 @@ def _label(g: nx.DiGraph, n: str, highlight: bool = False) -> str:
     if d.get("version"):
         extra += f" {d['version']}"
     style = _STYLE[d["kind"]] + (" reverse" if highlight else "")
-    return f"[{style}]{escape(n)}[/] [dim]{escape(extra)}[/]"
+    return f"[{style}]{escape(n)}[/]" + (f" [dim]{escape(extra)}[/]" if extra else "")
 
 
 def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: int,
@@ -957,8 +1097,10 @@ def dep_tree(g: nx.DiGraph, start: str, relations: frozenset[str], max_depth: in
         expanded.add(node)
         for succ in children(node):
             text = _label(g, succ, succ in highlight)
-            if note := edge_text(g.edges[node, succ], relations):
-                text += f" [dim]({note})[/]"
+            d = g.edges[node, succ]
+            notes = [n for n in (edge_text(d, relations), activity_text(g, d)) if n]
+            if notes:
+                text += f" [dim]({escape('; '.join(notes))})[/]"
             if succ in path:
                 branch.add(text + " [red]⟲ cycle[/]")
             elif dedupe and succ in expanded and children(succ):
@@ -1065,11 +1207,11 @@ def export_dot(g: nx.DiGraph, path: Path) -> None:
     lines = ["digraph cmake_deps {", "  node [style=filled];"]
     for n, d in sorted(g.nodes(data=True)):
         kind = d["kind"]
-        attrs = {**{k: v for k, v in d.items() if k not in PATH_ATTRIBUTES}, "kind": kind.value, "fillcolor": _DOT_COLORS[kind],
+        attrs = {**{k: v for k, v in d.items() if k not in LIST_ATTRIBUTES}, "kind": kind.value, "fillcolor": _DOT_COLORS[kind],
                  "shape": "note" if kind is Kind.FILE else "box"}
         lines.append(f"  {_dot_quote(n)} [{_dot_attrs(attrs)}];")
     for u, v, d in sorted(g.edges(data=True), key=lambda e: (e[0], e[1])):
-        attrs = {k: x for k, x in d.items() if k != "evidence"}
+        attrs = {k: x for k, x in d.items() if k not in ("evidence", "active_in")}
         attrs["label"] = ", ".join(edge_relations(d))
         lines.append(f"  {_dot_quote(u)} -> {_dot_quote(v)} [{_dot_attrs(attrs)}];")
     lines.append("}")
@@ -1128,6 +1270,14 @@ def main(
              "(case-insensitive substring, or glob with * ? []). Repeatable.")] = None,
     module_path: Annotated[Optional[List[Path]], typer.Option(
         "--module-path", "-m", help="Additional CMAKE_MODULE_PATH directories")] = None,
+    build_dir: Annotated[Optional[List[Path]], typer.Option(
+        "--build-dir", metavar="DIR",
+        help="Also read the File API reply and trace file of this build directory. "
+             "Runs nothing. Repeatable.")] = None,
+    preset: Annotated[Optional[List[str]], typer.Option(
+        "--preset", metavar="NAME",
+        help="Configure this CMake preset and use the result. This runs the project's CMake "
+             "code and changes the build directory. Repeatable.")] = None,
     dot: Annotated[Optional[Path], typer.Option(
         "--dot", help="Export the graph as Graphviz DOT")] = None,
     json_out: Annotated[Optional[Path], typer.Option(
@@ -1148,7 +1298,16 @@ def main(
     if not top.is_file():
         raise typer.BadParameter(f"No CMakeLists.txt in {source_dir}", param_hint="SOURCE_DIR")
 
-    an = Analyzer(source_dir, module_path).run()
+    try:
+        builds = [load_build(d, source_dir) for d in build_dir or ()]
+        for name in preset or ():
+            directory = configure_preset(source_dir, name, lambda line: typer.echo(line, err=True))
+            builds.append(load_build(directory, source_dir, name))
+    except BuildError as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        raise typer.Exit(1) from e
+
+    an = Analyzer(source_dir, module_path).run(builds)
     g = an.g
     top_id = an._rel(top.resolve())
     dedupe = not full
@@ -1164,6 +1323,10 @@ def main(
         raise typer.Exit(1)
 
     if not quiet:
+        if builds:
+            names = [b.name + (f" ({', '.join(b.configs)})" if b.configs != [""] else "")
+                     for b in builds]
+            console.print(f"Examined configurations: {escape(', '.join(names))}")
         if files:
             print_files(g, top_id, depth, dedupe, matches)
         elif target:

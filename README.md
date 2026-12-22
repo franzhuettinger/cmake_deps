@@ -4,7 +4,7 @@
 
 Show the dependencies of a CMake project as a tree: targets, link relationships, external packages and included files.
 
-`cmake-deps` reads the `CMakeLists.txt` files directly (static analysis). You don't need a configure run, a build directory or a working toolchain, so it also works on projects you cannot build locally.
+`cmake-deps` reads the `CMakeLists.txt` files directly (static analysis). You don't need a configure run, a build directory or a working toolchain, so it also works on projects you cannot build locally. If you have a build directory, it can [add what CMake actually did](#configured-builds).
 
 ```text
 Targets (roots = not linked by any other target)
@@ -27,6 +27,7 @@ Targets (roots = not linked by any other target)
 - Finds external packages: `find_package()` (with version and components), `pkg_check_modules()`, `FetchContent_Declare()`, `ExternalProject_Add()` and CPM.
 - Keeps every place that establishes a dependency, with file and line, even if two targets are related in several ways.
 - Records the `if()` condition under which each dependency applies (JSON output).
+- Optionally compares with configured builds: finds targets from wrapper functions and shows which presets and configurations a dependency is active in.
 - Detects cycles and lists unresolved names such as system libraries.
 - `--dep zlib` cuts the output down to the parts that lead to specific dependencies, which matters in large projects.
 - Exports an **interactive HTML tree** that needs no extra tools, as well as JSON and Graphviz DOT.
@@ -72,6 +73,8 @@ cmake-deps SOURCE_DIR [OPTIONS]
 | `--dep PATTERN` | Show only branches that lead to a matching dependency; repeatable ([details](#filtering-by-dependency)) |
 | `-d`, `--depth N` | Maximum tree depth (default: 99) |
 | `--full` | Expand subtrees again that were already shown |
+| `--build-dir DIR` | Also read this configured build directory; runs nothing; repeatable ([details](#configured-builds)) |
+| `--preset NAME` | Configure this CMake preset and use the result; **runs the project's CMake code**; repeatable |
 | `-m`, `--module-path DIR` | Additional directory for `include()` modules; repeatable |
 | `--html FILE` | Write the interactive HTML tree ([details](#interactive-html-tree)) |
 | `--json FILE` | Write the complete graph as JSON ([format](#json-format)) |
@@ -117,6 +120,45 @@ In large projects even `--depth 1` can print hundreds of lines. `--dep PATTERN` 
 
 Exports always contain the complete graph. For `--html`, `--dep` sets the initial filter, which you can change in the page.
 
+## Configured builds
+
+Static analysis cannot see what wrapper functions create or which conditions are true. A configured build directory answers both. Pass several to compare them:
+
+```bash
+cmake-deps . --preset debug --preset release
+```
+
+```text
+Examined configurations: debug (Debug), release (Release)
+Targets (roots = not linked by any other target)
+└── app executable
+    ├── core library:static (private)
+    ├── memcheck library:static (private; only in debug)
+    └── winsock library:static (private; not active in any examined configuration)
+```
+
+**`--preset NAME`** runs `cmake --preset NAME` with tracing enabled. This executes the project's CMake code and updates the preset's build directory. The command is printed first. `cmake-deps` never deletes anything, never uses `--fresh` and never runs `conan install`; if Conan's files are missing, run that yourself first. CMake's output goes to stderr.
+
+**`--build-dir DIR`** only reads files and runs nothing. The directory needs a File API reply and a trace file named `cmake-deps-trace.json`. To create both, request the File API reply once:
+
+```bash
+cmake -E make_directory build/.cmake/api/v1/query/client-cmake-deps
+```
+
+```bash
+cmake -E touch build/.cmake/api/v1/query/client-cmake-deps/codemodel-v2
+```
+
+Then configure as usual with these additional options:
+
+```bash
+cmake -B build --trace-expand --trace-format=json-v1 --trace-redirect=build/cmake-deps-trace.json
+```
+
+The trace provides targets, links and packages, including those from wrapper functions. The File API provides sources, include directories and defines per configuration. With only one of the two, the result is incomplete and a warning says so.
+
+For packages from Conan's `CMakeDeps` generator, the package table shows `conan` as the source and the version that was found.
+
 ## JSON format
 
 `--json FILE` writes the graph in the networkx node-link format, with one edge per pair of nodes. `schema_version` identifies the format.
@@ -126,12 +168,16 @@ Exports always contain the complete graph. For `--html`, `--dep` sets the initia
   "source": "a", "target": "b", "relation": "link", "visibility": "PUBLIC",
   "evidence": [
     {"relation": "link", "visibility": "PUBLIC", "file": "CMakeLists.txt", "line": 3,
-     "condition": "", "preset": "", "config": "", "origin": "static"}
+     "condition": "", "preset": "", "config": "", "origin": "static", "via": ""}
   ]
 }
 ```
 
-`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. `preset` and `config` are reserved and still empty. File IDs always use `/`, on Windows too.
+`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. File IDs always use `/`, on Windows too.
+
+`origin` tells where evidence comes from: `static` (read from the CMake files), `trace` or `fileapi` (see [Configured builds](#configured-builds)). For the last two, `preset` names the preset or build directory. `config` is empty if the evidence holds in all its configurations. If a wrapper function created the dependency, `file` and `line` point to its call and `via` to the command inside it.
+
+With configured builds, `graph.configurations` lists what was examined, and `active_in` on each edge lists where it holds: `"debug"` for a whole preset, `"debug/Release"` for a single configuration, or an empty list if it was found in none of them.
 
 `condition` is the text of all conditions that have to hold, or empty if the dependency always applies:
 
@@ -140,11 +186,11 @@ Exports always contain the complete graph. For `--html`, `--dep` sets the initia
 - List items that were added to a variable under a condition keep it when the variable is used later.
 - Simple generator expressions appear as `CONFIG:Debug`, `PLATFORM_ID:Windows`, `BUILD_INTERFACE`, `INSTALL_INTERFACE` or `LINK_ONLY`.
 
-Target nodes list their files in `sources` and their include directories in `include_dirs`. Each entry has the same fields as `evidence`, except that `path` replaces `relation`. `file_set` names the `FILE_SET`, if any. If `resolved` is `false`, `path` holds the original text because it could not be determined, for example for sources found with `file(GLOB)`.
+Target nodes list their files in `sources` and their include directories in `include_dirs`. Each entry has the same fields as `evidence`, except that `path` replaces `relation`. `file_set` names the `FILE_SET`, if any. If `resolved` is `false`, `path` holds the original text because it could not be determined, for example for sources found with `file(GLOB)`. Configured builds add `defines` and the real paths.
 
 **Changed in schema version 2** (version 1 had no `schema_version` field):
 
-- `schema_version`, `evidence`, `sources` and `include_dirs` are new.
+- `schema_version`, `evidence`, `active_in`, `sources`, `include_dirs` and `defines` are new.
 - `relation` and `visibility` used to hold whatever was found last, so a link could be reported as `build-order`. They are now the summary described above.
 - On Windows, file IDs used to contain backslashes.
 
@@ -160,14 +206,20 @@ Target nodes list their files in `sources` and their include directories in `inc
 
 ## Limitations
 
-The analysis is static and therefore an approximation:
+Without a configured build, the analysis is an approximation:
 
 - **Conditions:** they are recorded as text, not evaluated. All `if()`/`else()` branches are analyzed, so platform-specific dependencies appear together. Contradictory conditions are not detected, and a conditional `return()` is only reported as a warning.
 - **Variables:** only plain `set()`, `unset()` and `list(APPEND|PREPEND)` are evaluated. Values from `option()`, the environment, `string()`, `file()` or function results stay unknown. If several branches assign a variable with `set()`, only the last value is used.
-- **Functions and macros:** their calls are not evaluated. Targets created inside wrapper functions such as `my_add_library()` are not detected.
+- **Functions and macros:** their calls are not evaluated. Targets created inside wrapper functions such as `my_add_library()` are only detected with a [configured build](#configured-builds).
 - **Generator expressions:** only simple ones are supported, see [JSON format](#json-format). Others are reported as a warning.
 - **Ignored input:** linker flags, built-in CMake modules and the contents of fetched external packages are ignored.
 - **Repeated includes:** a file is analyzed again only if it is included from another directory or under another condition, at most 200 times.
+
+With configured builds:
+
+- **Only what ran counts:** "not active" means not active in the builds you passed, not that a dependency is never used.
+- **Conditions are still text:** they are taken from the source files. Inside a wrapper function they can refer to its parameters.
+- **Generator expressions:** only the simple ones are decided per configuration. `optimized` and `debug` treat only `Debug` as a debug configuration.
 
 ## Development
 
@@ -186,6 +238,7 @@ The project has these source files:
 
 - `cmake_deps.py` contains a small CMake tokenizer, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
 - `cmake_deps_model.py` contains the graph model shared by all modules: node kinds, relations, evidence and file IDs. Other modules import from it, never from `cmake_deps.py`.
+- `cmake_deps_build.py` reads configured build directories (trace and File API), `cmake_deps_presets.py` configures presets.
 - `cmake_deps_conditions.py` handles `if()` conditions and generator expressions.
 - `cmake_deps_sources.py` reads source files from the arguments of target commands.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.

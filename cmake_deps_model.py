@@ -56,9 +56,10 @@ class Evidence:
     file: str = ""        # file ID, see file_id()
     line: int = 0
     condition: str = ""   # CMake condition under which it applies
-    preset: str = ""
-    config: str = ""
+    preset: str = ""      # preset or build directory it was observed in
+    config: str = ""      # '' with a preset means: all configurations
     origin: str = "static"
+    via: str = ""         # "file:line" inside a wrapper function called at file and line
 
     def __post_init__(self) -> None:
         if self.origin not in ORIGINS:
@@ -84,8 +85,19 @@ class PathEntry:
     resolved: bool = True
 
 
-# Node attributes that hold lists of PathEntry
-PATH_ATTRIBUTES = ("sources", "include_dirs")
+@dataclass(frozen=True)
+class DefineEntry:
+    """A preprocessor define of a target (node attribute `defines`)."""
+    define: str
+    file: str = ""
+    line: int = 0
+    preset: str = ""
+    config: str = ""
+    origin: str = "fileapi"
+
+
+# Node attributes that hold lists of PathEntry or DefineEntry
+LIST_ATTRIBUTES = ("sources", "include_dirs", "defines")
 
 
 def _rank(order: tuple, value: str) -> int:
@@ -140,6 +152,37 @@ def edge_description(d: dict) -> str:
                      for r in edge_relations(d))
 
 
+# --------------------------------------------------------------------------- #
+# Configurations
+# --------------------------------------------------------------------------- #
+def set_activity(g: nx.DiGraph, configurations: Dict[str, List[str]]) -> None:
+    """Set `active_in` on every edge: where it was observed, [] for nowhere.
+
+    `configurations` maps each traced preset to its configurations. An entry
+    is "preset" if the edge holds in all of them, else "preset/config".
+    """
+    for _, _, d in g.edges(data=True):
+        found: Dict[str, set] = {}
+        for e in d["evidence"]:
+            if e.preset in configurations:
+                found.setdefault(e.preset, set()).update(
+                    [e.config] if e.config else configurations[e.preset])
+        d["active_in"] = []
+        for preset, configs in configurations.items():
+            active = [c for c in configs if c in found.get(preset, ())]
+            d["active_in"] += [preset] if active == configs else [f"{preset}/{c}" for c in active]
+
+
+def activity_text(g: nx.DiGraph, d: dict) -> str:
+    """Note on where an edge holds; '' if it holds everywhere or nothing is known."""
+    if "active_in" not in d:
+        return ""
+    if not d["active_in"]:
+        return "not active in any examined configuration"
+    traced = [c["name"] for c in g.graph.get("configurations", ()) if c["trace"]]
+    return "" if d["active_in"] == traced else f"only in {', '.join(d['active_in'])}"
+
+
 def relation_subgraph(g: nx.DiGraph, relations: FrozenSet[str]) -> nx.DiGraph:
     """View of g restricted to edges that have one of `relations`."""
     return g.edge_subgraph((u, v) for u, v, d in g.edges(data=True) if has_relation(d, relations))
@@ -147,9 +190,9 @@ def relation_subgraph(g: nx.DiGraph, relations: FrozenSet[str]) -> nx.DiGraph:
 
 def plain_graph(g: nx.DiGraph) -> nx.DiGraph:
     """Copy of g that only holds JSON-compatible attribute values."""
-    out = nx.DiGraph()
+    out = nx.DiGraph(**g.graph)
     for n, d in g.nodes(data=True):
-        paths = {k: [asdict(e) for e in d[k]] for k in PATH_ATTRIBUTES if k in d}
+        paths = {k: [asdict(e) for e in d[k]] for k in LIST_ATTRIBUTES if k in d}
         out.add_node(n, **{**d, "kind": d["kind"].value, **paths})
     for u, v, d in g.edges(data=True):
         evidence: List[Dict] = [asdict(e) for e in d.get("evidence", ())]
