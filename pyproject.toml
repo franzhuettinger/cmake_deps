@@ -30,7 +30,10 @@ Homepage = "https://github.com/franzhuettinger/cmake_deps"
 cmake-deps = "cmake_deps:app"
 
 [tool.setuptools]
-py-modules = ["cmake_deps", "cmake_deps_html"]
+py-modules = ["cmake_deps", "cmake_deps_build", "cmake_deps_check", "cmake_deps_conditions",
+              "cmake_deps_findings", "cmake_deps_html", "cmake_deps_includes",
+              "cmake_deps_model", "cmake_deps_presets", "cmake_deps_sources", "cmake_deps_tlog",
+              "cmake_deps_uncaptured"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-cov>=5"]
@@ -39,7 +42,10 @@ dev = ["pytest>=8", "pytest-cov>=5"]
 testpaths = ["tests"]
 
 [tool.coverage.run]
-source = ["cmake_deps", "cmake_deps_html"]
+source = ["cmake_deps", "cmake_deps_build", "cmake_deps_check", "cmake_deps_conditions",
+          "cmake_deps_findings", "cmake_deps_html", "cmake_deps_includes",
+          "cmake_deps_model", "cmake_deps_presets", "cmake_deps_sources", "cmake_deps_tlog",
+          "cmake_deps_uncaptured"]
 branch = true
 
 [tool.coverage.report]

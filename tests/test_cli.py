@@ -107,7 +107,7 @@ def test_quiet_with_exports(sample_dir, tmp_path):
 def test_json_export(sample_dir, tmp_path):
     path = tmp_path / "deps.json"
     run(sample_dir, "-q", "--json", path)
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     nodes = {n["id"]: n for n in data["nodes"]}
     assert nodes["app"]["kind"] == "target"
     assert nodes["ZLIB"]["kind"] == "package"
@@ -118,7 +118,7 @@ def test_json_export(sample_dir, tmp_path):
 def test_dot_export_quotes_namespaced_ids(sample_dir, tmp_path):
     path = tmp_path / "deps.dot"
     run(sample_dir, "-q", "--dot", path)
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     assert text.startswith(("digraph", "strict digraph"))
     assert '"Qt6::Core"' in text
 
@@ -163,7 +163,7 @@ def test_dot_export_escapes_quotes(project, tmp_path):
     root = project({"CMakeLists.txt": 'add_custom_target([[say"hi]])'})
     path = tmp_path / "deps.dot"
     run(root, "-q", "--dot", path)
-    assert r'"say\"hi" [' in path.read_text()
+    assert r'"say\"hi" [' in path.read_text(encoding="utf-8")
 
 
 def test_target_with_dep_filter(sample_dir):
