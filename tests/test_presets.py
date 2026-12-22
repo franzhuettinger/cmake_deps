@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 
@@ -98,7 +99,10 @@ def test_cmake_not_installed(root, monkeypatch):
 
 
 # -- Real CMake -------------------------------------------------------------- #
-needs_cmake = pytest.mark.skipif(not shutil.which("cmake"), reason="cmake is not installed")
+# GitHub's runners have CMake, so a missing one must not go unnoticed there.
+needs_cmake = pytest.mark.skipif(
+    not shutil.which("cmake") and os.environ.get("GITHUB_ACTIONS") != "true",
+    reason="cmake is not installed")
 
 
 @needs_cmake
@@ -145,4 +149,8 @@ def test_real_cmake_end_to_end(project, tmp_path):
     assert edges["wrapped", "iface"]["active_in"] == ["plain", "extra"]
     debug = edges["wrapped", "dbg_only"]["active_in"]
     multi = "Debug" in data["graph"]["configurations"][0]["configs"]
+    if sys.platform == "win32":
+        assert multi  # Visual Studio, not a single-configuration generator
+        cache = (root / "build/plain/CMakeCache.txt").read_text(encoding="utf-8")
+        assert "CMAKE_GENERATOR:INTERNAL=Visual Studio" in cache
     assert debug == (["plain/Debug", "extra/Debug"] if multi else [])

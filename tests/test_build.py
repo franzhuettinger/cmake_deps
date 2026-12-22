@@ -220,7 +220,7 @@ def test_sources_includes_and_defines_per_config(project):
     b.call("add_library", "a", "a.cpp", line=2)
     b.write_trace()
     graph, node = backtrace("CMakeLists.txt", 2)
-    inc, sdk = (root / "inc").as_posix(), "/opt/sdk/include"
+    inc, sdk = (root / "inc").as_posix(), (root.parent / "sdk").as_posix()
 
     def target(extra, includes, defines):
         return {"backtraceGraph": graph, "backtrace": node,
