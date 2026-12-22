@@ -3,7 +3,7 @@ add_library(atlas::net ALIAS atlas_net)
 target_link_libraries(atlas_net
   PUBLIC  atlas::core
   PRIVATE PkgConfig::CURL nlohmann_json::nlohmann_json
-          $<$<PLATFORM_ID:Windows>:ws2_32>  # generator expression: ignored
+          $<$<PLATFORM_ID:Windows>:ws2_32>
 )
 if(WIN32)
   target_link_libraries(atlas_net PRIVATE crypt32)

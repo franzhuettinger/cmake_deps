@@ -65,6 +65,29 @@ class Evidence:
             raise ValueError(f"unknown origin {self.origin!r}")
 
 
+@dataclass(frozen=True)
+class PathEntry:
+    """A source file or include directory of a target.
+
+    Targets keep them in the node attributes `sources` and `include_dirs`.
+    `path` is a file ID, or the original text if `resolved` is False.
+    """
+    path: str
+    visibility: str = ""
+    file: str = ""        # where it is declared, like Evidence
+    line: int = 0
+    condition: str = ""
+    preset: str = ""
+    config: str = ""
+    origin: str = "static"
+    file_set: str = ""    # name of the target_sources() FILE_SET, if any
+    resolved: bool = True
+
+
+# Node attributes that hold lists of PathEntry
+PATH_ATTRIBUTES = ("sources", "include_dirs")
+
+
 def _rank(order: tuple, value: str) -> int:
     return order.index(value) if value in order else len(order)
 
@@ -126,7 +149,8 @@ def plain_graph(g: nx.DiGraph) -> nx.DiGraph:
     """Copy of g that only holds JSON-compatible attribute values."""
     out = nx.DiGraph()
     for n, d in g.nodes(data=True):
-        out.add_node(n, **{**d, "kind": d["kind"].value})
+        paths = {k: [asdict(e) for e in d[k]] for k in PATH_ATTRIBUTES if k in d}
+        out.add_node(n, **{**d, "kind": d["kind"].value, **paths})
     for u, v, d in g.edges(data=True):
         evidence: List[Dict] = [asdict(e) for e in d.get("evidence", ())]
         out.add_edge(u, v, **{**d, "evidence": evidence})

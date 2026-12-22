@@ -26,6 +26,7 @@ Targets (roots = not linked by any other target)
 - Finds targets and their links (`target_link_libraries()` with `PUBLIC`/`PRIVATE`/`INTERFACE`, `add_dependencies()`, aliases).
 - Finds external packages: `find_package()` (with version and components), `pkg_check_modules()`, `FetchContent_Declare()`, `ExternalProject_Add()` and CPM.
 - Keeps every place that establishes a dependency, with file and line, even if two targets are related in several ways.
+- Records the `if()` condition under which each dependency applies (JSON output).
 - Detects cycles and lists unresolved names such as system libraries.
 - `--dep zlib` cuts the output down to the parts that lead to specific dependencies, which matters in large projects.
 - Exports an **interactive HTML tree** that needs no extra tools, as well as JSON and Graphviz DOT.
@@ -130,11 +131,20 @@ Exports always contain the complete graph. For `--html`, `--dep` sets the initia
 }
 ```
 
-`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. `condition`, `preset` and `config` are reserved and still empty. File IDs always use `/`, on Windows too.
+`evidence` lists every place that establishes the dependency. `relation` and `visibility` summarize it: links take precedence over other relations, and the widest visibility wins. `preset` and `config` are reserved and still empty. File IDs always use `/`, on Windows too.
+
+`condition` is the text of all conditions that have to hold, or empty if the dependency always applies:
+
+- Nested `if()` blocks are joined with `AND`. `elseif()` and `else()` include the negated earlier branches, for example `NOT WIN32 AND APPLE`.
+- Files added under a condition with `add_subdirectory()` or `include()` inherit it.
+- List items that were added to a variable under a condition keep it when the variable is used later.
+- Simple generator expressions appear as `CONFIG:Debug`, `PLATFORM_ID:Windows`, `BUILD_INTERFACE`, `INSTALL_INTERFACE` or `LINK_ONLY`.
+
+Target nodes list their files in `sources` and their include directories in `include_dirs`. Each entry has the same fields as `evidence`, except that `path` replaces `relation`. `file_set` names the `FILE_SET`, if any. If `resolved` is `false`, `path` holds the original text because it could not be determined, for example for sources found with `file(GLOB)`.
 
 **Changed in schema version 2** (version 1 had no `schema_version` field):
 
-- `schema_version` and `evidence` are new.
+- `schema_version`, `evidence`, `sources` and `include_dirs` are new.
 - `relation` and `visibility` used to hold whatever was found last, so a link could be reported as `build-order`. They are now the summary described above.
 - On Windows, file IDs used to contain backslashes.
 
@@ -152,11 +162,12 @@ Exports always contain the complete graph. For `--html`, `--dep` sets the initia
 
 The analysis is static and therefore an approximation:
 
-- **Conditions:** all `if()`/`else()` branches are evaluated, so platform-specific dependencies appear together.
-- **Variables:** only plain `set()`, `unset()` and `list(APPEND|PREPEND)` are evaluated. Values from `option()`, the environment, `string()`, `file()` or function results stay unknown.
+- **Conditions:** they are recorded as text, not evaluated. All `if()`/`else()` branches are analyzed, so platform-specific dependencies appear together. Contradictory conditions are not detected, and a conditional `return()` is only reported as a warning.
+- **Variables:** only plain `set()`, `unset()` and `list(APPEND|PREPEND)` are evaluated. Values from `option()`, the environment, `string()`, `file()` or function results stay unknown. If several branches assign a variable with `set()`, only the last value is used.
 - **Functions and macros:** their calls are not evaluated. Targets created inside wrapper functions such as `my_add_library()` are not detected.
-- **Ignored input:** generator expressions (`$<…>`), linker flags, built-in CMake modules and the contents of fetched external packages are ignored.
-- **Repeated includes:** each file is analyzed only once, even if it is included several times.
+- **Generator expressions:** only simple ones are supported, see [JSON format](#json-format). Others are reported as a warning.
+- **Ignored input:** linker flags, built-in CMake modules and the contents of fetched external packages are ignored.
+- **Repeated includes:** a file is analyzed again only if it is included from another directory or under another condition, at most 200 times.
 
 ## Development
 
@@ -171,10 +182,12 @@ Run the tests with `uv run pytest`. No CMake installation is needed: the tests u
 
 To measure test coverage, run `uv run pytest --cov`. Add `--cov-report=html` for a browsable report in `htmlcov/`. Each CI run shows the coverage table in its summary and attaches the HTML report as the `coverage-html` artifact.
 
-The project has three source files:
+The project has these source files:
 
 - `cmake_deps.py` contains a small CMake tokenizer, the analysis and the CLI. Each supported CMake command has a handler method `_cmd_<command>()` in the `Analyzer` class. To support another command, add another such method.
 - `cmake_deps_model.py` contains the graph model shared by all modules: node kinds, relations, evidence and file IDs. Other modules import from it, never from `cmake_deps.py`.
+- `cmake_deps_conditions.py` handles `if()` conditions and generator expressions.
+- `cmake_deps_sources.py` reads source files from the arguments of target commands.
 - `cmake_deps_html.py` contains the HTML/JavaScript template for `--html`.
 
 Tests live in `tests/`. A new command handler should come with a test in `tests/test_analyzer.py`.

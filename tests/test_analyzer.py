@@ -56,10 +56,10 @@ def test_link_visibility(analyze):
     assert all(edge(an, "a", v)["relation"] == "link" for v in vis)
 
 
-def test_link_ignores_flags_genex_config_keywords_and_unresolved_vars(analyze):
+def test_link_ignores_flags_config_keywords_and_unresolved_vars(analyze):
     an = analyze({"CMakeLists.txt": """
         add_library(a STATIC a.cpp)
-        target_link_libraries(a PRIVATE -pthread $<$<CONFIG:Debug>:dbg>
+        target_link_libraries(a PRIVATE -pthread
                               debug dlib optimized olib ${UNSET_VAR})
     """})
     assert set(an.g.successors("a")) == {"dlib", "olib"}

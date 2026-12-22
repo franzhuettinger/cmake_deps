@@ -14,8 +14,8 @@ Static analysis (no configure run required):
     pkg_search_module(), FetchContent_Declare(), ExternalProject_Add(),
     CPMAddPackage(), CPMFindPackage()
 
-Note: all if()/else() branches are evaluated (over-approximation), and
-variables are only resolved from plain set() / list(APPEND|PREPEND) calls.
+Note: conditions are recorded as text but not evaluated, so all if()/else()
+branches appear in the result (over-approximation). Variables are only resolved from plain set() / list(APPEND|PREPEND) calls.
 
 Libraries:
   networkx   - graph, transitivity, cycles, JSON/DOT export
@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 import networkx as nx
 import typer
@@ -43,10 +44,14 @@ from rich.markup import escape
 from rich.table import Table
 from rich.tree import Tree
 
+from cmake_deps_conditions import (ConditionStack, Terms, expand_genex, join_terms, merge_terms,
+                                   split_items)
 from cmake_deps_html import render_html
-from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, SCHEMA_VERSION, Evidence, Kind,
-                              add_evidence, edge_description, edge_relations, edge_text, file_id,
-                              has_relation, path_key, plain_graph, relation_subgraph)
+from cmake_deps_model import (FILE_RELATIONS, LINK_RELATIONS, PATH_ATTRIBUTES, SCHEMA_VERSION,
+                              Evidence, Kind, PathEntry, add_evidence, edge_description,
+                              edge_relations, edge_text, file_id, has_relation, path_key,
+                              plain_graph, relation_subgraph)
+from cmake_deps_sources import VISIBILITIES, definition_sources, target_sources_groups
 
 try:  # Python >= 3.9
     from typing import Annotated
@@ -69,8 +74,13 @@ _TLL_VISIBILITY = {
     "LINK_PUBLIC": "PUBLIC", "LINK_PRIVATE": "PRIVATE",
     "LINK_INTERFACE_LIBRARIES": "INTERFACE",
 }
-# target_link_libraries(): per-configuration keywords (not dependencies)
-_TLL_CONFIG_KEYWORDS = {"debug", "optimized", "general"}
+# target_link_libraries(): keywords that restrict the next item to configurations
+_TLL_CONFIG_KEYWORDS: dict[str, Terms] = {
+    "debug": ("CONFIG:Debug",), "optimized": ("NOT CONFIG:Debug",), "general": ()}
+
+# A file is analyzed again for every other directory or condition it is
+# included from. The limit keeps nested conditional includes from exploding.
+MAX_CONTEXTS_PER_FILE = 200
 
 _TARGET_TYPES = ("STATIC", "SHARED", "MODULE", "INTERFACE", "OBJECT", "IMPORTED", "ALIAS")
 
@@ -293,6 +303,11 @@ def _keyword_value(args: list[str], keyword: str) -> str:
         return ""
 
 
+def _split_items(args: list[str]) -> list[str]:
+    """Like _split_list(), but keeps generator expressions in one piece."""
+    return [item for arg in args for item in split_items(arg)]
+
+
 def _split_list(args: list[str]) -> list[str]:
     """Flatten CMake ';'-lists (produced by variable expansion) into single items."""
     return [item for arg in args for item in arg.split(";") if item]
@@ -301,19 +316,32 @@ def _split_list(args: list[str]) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Analysis
 # --------------------------------------------------------------------------- #
+# List item -> alternative conditions, each a tuple of terms
+ItemConditions = Dict[str, Tuple[Terms, ...]]
+ALWAYS: tuple[Terms, ...] = ((),)
+
+
 @dataclass
 class Scope:
     """A CMake variable scope. add_subdirectory() creates a child, include() shares it."""
     vars: dict[str, str] = field(default_factory=dict)
     parent: Optional[Scope] = None
+    # Variable -> list item -> conditions under which the item was added.
+    # Items that are always present are missing.
+    conditions: dict[str, ItemConditions] = field(default_factory=dict)
 
     def child(self) -> Scope:
-        return Scope(dict(self.vars), parent=self)
+        return Scope(dict(self.vars), parent=self, conditions=dict(self.conditions))
 
-    def set(self, name: str, value: Optional[str], parent_scope: bool = False) -> None:
+    def set(self, name: str, value: Optional[str], parent_scope: bool = False,
+            conditions: Optional[ItemConditions] = None) -> None:
         scope = self.parent if parent_scope else self
         if scope is None:
             return
+        if conditions:
+            scope.conditions[name] = conditions
+        else:
+            scope.conditions.pop(name, None)
         if value is None:
             scope.vars.pop(name, None)
         else:
@@ -348,6 +376,35 @@ class Context:
     file_id: str
     source_dir: Path  # CMAKE_CURRENT_SOURCE_DIR – unchanged by include()
     line: int = 0
+    conditions: ConditionStack = field(default_factory=ConditionStack)
+    # About the current command: variables it uses and conditions of their items
+    variables: frozenset[str] = frozenset()
+    items: ItemConditions = field(default_factory=dict)
+
+    @property
+    def terms(self) -> Terms:
+        """Condition under which the current command runs."""
+        return self.conditions.terms
+
+    def enter(self, cmd: Command) -> None:
+        """Make `cmd` the current command and trace conditional variable values."""
+        self.line = cmd.line
+        self.items = {}
+        self.variables = frozenset(v for arg in cmd.args if "${" in arg
+                                   for v in _VAR_RE.findall(arg))
+        if self.scope.conditions.keys().isdisjoint(self.variables):
+            return
+        for arg in cmd.args:
+            for name in _VAR_RE.findall(arg):
+                known = self.scope.conditions.get(name, {})
+                if arg == f"${{{name}}}":
+                    self.items.update(known)
+                elif len(known) == 1:  # part of a longer name such as lib${SUFFIX}
+                    for item in split_items(self.scope.expand(arg)):
+                        self.items[item] = next(iter(known.values()))
+        for arg in cmd.args:
+            if "${" not in arg:
+                self.items.pop(arg, None)  # also named directly, so always present
 
 
 class Analyzer:
@@ -355,7 +412,9 @@ class Analyzer:
         self.root = root.resolve()
         self.module_paths = list(module_paths or [])
         self.g = nx.DiGraph()
-        self.visited: set[Path] = set()
+        self._contexts: dict[str, list[tuple[Path, frozenset[str]]]] = {}
+        self._active: list[str] = []  # files being processed, outermost first
+        self._parsed: dict[str, list[Command]] = {}
         self.warnings: list[str] = []
         self._ids: dict[str, str] = {}  # path_key() -> file ID as first seen
 
@@ -366,16 +425,58 @@ class Analyzer:
             return
         self.g.add_node(name, kind=kind, **attrs)
 
-    def _add_edge(self, u: str, v: str, relation: str, ctx: Context, visibility: str = "") -> None:
-        """Record that the command at `ctx` establishes `relation` between u and v."""
-        add_evidence(self.g, u, v, Evidence(relation, visibility, ctx.file_id, ctx.line))
+    def _add_edge(self, u: str, v: str, relation: str, ctx: Context, visibility: str = "",
+                  terms: Terms = ()) -> None:
+        """Record that the command at `ctx` establishes `relation` between u and v.
+
+        `terms` restrict the edge further than the command itself.
+        """
+        condition = join_terms(merge_terms(ctx.terms, terms))
+        add_evidence(self.g, u, v, Evidence(relation, visibility, ctx.file_id, ctx.line, condition))
+
+    def _resolve(self, item: str, ctx: Context) -> Iterator[tuple[str, Terms, bool]]:
+        """Values of one argument item as (value, conditions, resolved).
+
+        Unsupported generator expressions are reported and yielded unresolved.
+        """
+        expanded = expand_genex(item)
+        if expanded is None:
+            self._warn(ctx, f"generator expression not evaluated: {item}")
+        for alternative in ctx.items.get(item, ALWAYS):
+            if expanded is None:
+                yield item, alternative, False
+                continue
+            for value, terms in expanded:
+                yield value, merge_terms(alternative, terms), not _VAR_RE.search(value)
+
+    def _add_paths(self, target: str, attribute: str, items: Iterable[str], ctx: Context,
+                   visibility: str, file_set: str = "", front: bool = False) -> None:
+        """Add source files or include directories to a target node."""
+        new = []
+        for item in items:
+            for value, terms, resolved in self._resolve(item, ctx):
+                if "INSTALL_INTERFACE" in terms:
+                    continue  # relative to the installation, not to the sources
+                path = self._rel(Path(os.path.normpath(ctx.source_dir / value))) \
+                    if resolved else value
+                new.append(PathEntry(path, visibility, ctx.file_id, ctx.line,
+                                     join_terms(merge_terms(ctx.terms, terms)),
+                                     file_set=file_set, resolved=resolved))
+        entries = self.g.nodes[target].setdefault(attribute, [])
+        new = [e for e in dict.fromkeys(new) if e not in entries]
+        at = 0 if front else len(entries)
+        entries[at:at] = new
 
     def _rel(self, p: Path) -> str:
         """Node ID of a file; spellings that differ only in case share one ID on Windows."""
         return self._ids.setdefault(path_key(p), file_id(p, self.root))
 
     def _warn(self, ctx: Context, message: str) -> None:
-        self.warnings.append(f"{ctx.file_id}:{ctx.line}: {message}")
+        self._warn_once(f"{ctx.file_id}:{ctx.line}: {message}")
+
+    def _warn_once(self, text: str) -> None:
+        if text not in self.warnings:  # files can be analyzed several times
+            self.warnings.append(text)
 
     # -- Recursion ---------------------------------------------------------- #
     def run(self) -> Analyzer:
@@ -393,32 +494,59 @@ class Analyzer:
         self._add_node(fid, Kind.FILE)
         if parent:
             self._add_edge(parent.file_id, fid, relation, parent)
-        if file in self.visited:
+        terms = parent.terms if parent else ()
+        key = path_key(file)
+        if key in self._active or not self._is_new_context(key, fid, source_dir, frozenset(terms)):
             return
-        self.visited.add(file)
-
-        try:
-            commands = list(iter_commands(file))
-        except CMakeSyntaxError as e:
-            self.warnings.append(f"{fid}: parse error: {e}")
-            return
-        except OSError as e:
-            self.warnings.append(f"{fid}: cannot read: {e.strerror or e}")
-            return
+        if key not in self._parsed:
+            try:
+                self._parsed[key] = list(iter_commands(file))
+            except CMakeSyntaxError as e:
+                self._warn_once(f"{fid}: parse error: {e}")
+                return
+            except OSError as e:
+                self._warn_once(f"{fid}: cannot read: {e.strerror or e}")
+                return
 
         # CMAKE_CURRENT_LIST_* point to the file being processed and are
         # restored afterwards (matters for include(), which shares the scope).
         saved = {k: scope.vars.get(k) for k in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_LIST_FILE")}
         scope.vars.update(CMAKE_CURRENT_LIST_DIR=file.parent.as_posix(),
                           CMAKE_CURRENT_LIST_FILE=file.as_posix())
-        ctx = Context(scope, fid, source_dir)
-        for cmd in commands:
+        ctx = Context(scope, fid, source_dir, conditions=ConditionStack(terms))
+        self._active.append(key)
+        for cmd in self._parsed[key]:
+            if ctx.conditions.feed(cmd.name, cmd.args):
+                continue
             handler = getattr(self, f"_cmd_{cmd.name}", None)
             if handler:
-                ctx.line = cmd.line
+                ctx.enter(cmd)
                 handler([scope.expand(x) for x in cmd.args], ctx)
+        self._active.pop()
         for k, v in saved.items():
             scope.set(k, v)
+
+    def _is_new_context(self, key: str, fid: str, source_dir: Path,
+                        terms: frozenset[str]) -> bool:
+        """Whether analyzing a file again can add something.
+
+        It cannot if the file was already analyzed for the same directory
+        under the same or a wider condition.
+        """
+        seen = self._contexts.setdefault(key, [])
+        if any(d == source_dir and earlier <= terms for d, earlier in seen):
+            return False
+        if len(seen) >= MAX_CONTEXTS_PER_FILE:
+            self._warn_once(f"{fid}: included in more than {MAX_CONTEXTS_PER_FILE} different "
+                            "contexts, the remaining ones are not analyzed")
+            return False
+        seen.append((source_dir, terms))
+        return True
+
+    def _cmd_return(self, a: list[str], ctx: Context) -> None:
+        if ctx.conditions.local_terms:
+            self._warn(ctx, f"return() if {join_terms(ctx.conditions.local_terms)}: "
+                            "conditions of later commands do not reflect this")
 
     def _finalize(self) -> None:
         """Classify namespaced references (Foo::Bar) that were never defined."""
@@ -436,9 +564,37 @@ class Analyzer:
                 # Derived from the name, so cite the places that use it.
                 for _, _, used in list(self.g.in_edges(n, data=True)):
                     for e in used["evidence"]:
-                        add_evidence(self.g, prefix, n, Evidence("component", "", e.file, e.line))
+                        add_evidence(self.g, prefix, n,
+                                     replace(e, relation="component", visibility=""))
 
     # -- Variables ---------------------------------------------------------- #
+    def _assign(self, ctx: Context, name: str, values: list[str], parent_scope: bool = False,
+                added: Optional[list[str]] = None) -> None:
+        """Set a variable and remember the conditions of its items.
+
+        Items of the old value keep their conditions when they are taken over,
+        because they are present even if this command does not run. `added`
+        lists the new items; by default these are all that are not taken over.
+        """
+        value = ";".join(values)
+        known = ctx.scope.conditions.get(name, {})
+        if not (ctx.terms or ctx.items or known):
+            ctx.scope.set(name, value, parent_scope)
+            return
+        old: set[str] = set()
+        if added is not None or name in ctx.variables:
+            old = set(split_items(ctx.scope.vars.get(name, "")))
+        items = split_items(value)
+        new = set(items) - old if added is None else set(_split_items(added))
+        conditions: ItemConditions = {}
+        for item in items:
+            found = list(known.get(item, ALWAYS)) if item in old else []
+            if item in new:
+                found += [merge_terms(ctx.terms, x) for x in ctx.items.get(item, ALWAYS)]
+            if () not in found:
+                conditions[item] = tuple(dict.fromkeys(found))
+        ctx.scope.set(name, value, parent_scope, conditions)
+
     def _cmd_set(self, a: list[str], ctx: Context) -> None:
         if not a:
             return
@@ -448,12 +604,15 @@ class Analyzer:
             if name in ctx.scope.vars and "FORCE" not in values:
                 return
             values = values[:values.index("CACHE")]
-            ctx.scope.set(name, ";".join(values))
+            self._assign(ctx, name, values)
             return
         parent_scope = values[-1:] == ["PARENT_SCOPE"]
         if parent_scope:
             values = values[:-1]
-        ctx.scope.set(name, ";".join(values) if values else None, parent_scope)
+        if values:
+            self._assign(ctx, name, values, parent_scope)
+        else:
+            ctx.scope.set(name, None, parent_scope)
 
     def _cmd_unset(self, a: list[str], ctx: Context) -> None:
         if a:
@@ -463,7 +622,7 @@ class Analyzer:
         if len(a) >= 3 and a[0] in ("APPEND", "PREPEND"):
             old = [v for v in ctx.scope.vars.get(a[1], "").split(";") if v]
             new = old + a[2:] if a[0] == "APPEND" else a[2:] + old
-            ctx.scope.set(a[1], ";".join(new))
+            self._assign(ctx, a[1], new, added=a[2:])
 
     def _cmd_project(self, a: list[str], ctx: Context) -> None:
         if a:
@@ -516,6 +675,9 @@ class Analyzer:
         if aliased := _keyword_value(a, "ALIAS"):
             self._add_node(aliased, Kind.UNKNOWN)
             self._add_edge(a[0], aliased, "alias", ctx)
+        sources = definition_sources(_split_items(a[1:]), ttype)
+        if sources:
+            self._add_paths(a[0], "sources", sources, ctx, "PRIVATE")
 
     def _cmd_add_library(self, a: list[str], ctx: Context) -> None:
         self._define_target(a, ctx, "library")
@@ -533,27 +695,61 @@ class Analyzer:
         if _VAR_RE.search(tgt):
             return  # target name is an unresolved variable
         self._add_node(tgt, Kind.UNKNOWN)
-        for item in a[1:]:
+        config: Terms = ()
+        for item in _split_items(a[1:]):
             if item in _TLL_VISIBILITY:
                 visibility = _TLL_VISIBILITY[item]
-                continue
-            if item in _TLL_CONFIG_KEYWORDS:
-                continue
-            for dep in filter(None, item.split(";")):
-                if dep.startswith(("-", "$<")) or _VAR_RE.search(dep):
-                    continue  # linker flags, generator expressions, unresolved variables
+            elif item in _TLL_CONFIG_KEYWORDS:
+                config = _TLL_CONFIG_KEYWORDS[item]
+            else:
+                self._add_dependency(tgt, item, "link", ctx, visibility, config)
+                config = ()
+
+    def _add_dependency(self, target: str, item: str, relation: str, ctx: Context,
+                        visibility: str = "", terms: Terms = ()) -> None:
+        if item.startswith("-"):
+            return  # linker flag
+        for dep, dep_terms, resolved in self._resolve(item, ctx):
+            if resolved and not dep.startswith("-"):
                 self._add_node(dep, Kind.UNKNOWN)
-                self._add_edge(tgt, dep, "link", ctx, visibility)
+                self._add_edge(target, dep, relation, ctx, visibility, merge_terms(terms, dep_terms))
+
+    def _cmd_target_sources(self, a: list[str], ctx: Context) -> None:
+        if not a or _VAR_RE.search(a[0]):
+            return
+        self._add_node(a[0], Kind.UNKNOWN)
+        for group in target_sources_groups(_split_items(a[1:])):
+            if group.set_type == "HEADERS":
+                # The base directories of a header set are include directories.
+                known = any(e.file_set == group.file_set
+                            for e in self.g.nodes[a[0]].get("include_dirs", ()))
+                base_dirs = group.base_dirs or ([] if known else ["."])
+                self._add_paths(a[0], "include_dirs", base_dirs, ctx, group.visibility,
+                                group.file_set)
+            self._add_paths(a[0], "sources", group.files, ctx, group.visibility, group.file_set)
+
+    def _cmd_target_include_directories(self, a: list[str], ctx: Context) -> None:
+        if not a or _VAR_RE.search(a[0]):
+            return
+        self._add_node(a[0], Kind.UNKNOWN)
+        groups: list[tuple[str, list[str]]] = [("PUBLIC", [])]
+        front = False
+        for item in _split_items(a[1:]):
+            if item in VISIBILITIES:
+                groups.append((item, []))
+            elif item in ("BEFORE", "AFTER"):
+                front = item == "BEFORE"
+            elif item != "SYSTEM":
+                groups[-1][1].append(item)
+        for visibility, dirs in reversed(groups) if front else groups:
+            self._add_paths(a[0], "include_dirs", dirs, ctx, visibility, front=front)
 
     def _cmd_add_dependencies(self, a: list[str], ctx: Context) -> None:
         if len(a) < 2 or _VAR_RE.search(a[0]):
             return  # nothing to add, or the target name is an unresolved variable
         self._add_node(a[0], Kind.UNKNOWN)
-        for dep in _split_list(a[1:]):
-            if _VAR_RE.search(dep):
-                continue
-            self._add_node(dep, Kind.UNKNOWN)
-            self._add_edge(a[0], dep, "build-order", ctx)
+        for dep in _split_items(a[1:]):
+            self._add_dependency(a[0], dep, "build-order", ctx)
 
     # -- External packages -------------------------------------------------- #
     def _add_package(self, name: str, ctx: Context, via: str, version: str = "") -> None:
@@ -869,7 +1065,7 @@ def export_dot(g: nx.DiGraph, path: Path) -> None:
     lines = ["digraph cmake_deps {", "  node [style=filled];"]
     for n, d in sorted(g.nodes(data=True)):
         kind = d["kind"]
-        attrs = {**d, "kind": kind.value, "fillcolor": _DOT_COLORS[kind],
+        attrs = {**{k: v for k, v in d.items() if k not in PATH_ATTRIBUTES}, "kind": kind.value, "fillcolor": _DOT_COLORS[kind],
                  "shape": "note" if kind is Kind.FILE else "box"}
         lines.append(f"  {_dot_quote(n)} [{_dot_attrs(attrs)}];")
     for u, v, d in sorted(g.edges(data=True), key=lambda e: (e[0], e[1])):

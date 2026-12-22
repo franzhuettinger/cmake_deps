@@ -81,7 +81,8 @@ def test_links_with_visibility(g):
         ("atlas_net", "atlas::core"): "PUBLIC",
         ("atlas_net", "PkgConfig::CURL"): "PRIVATE",
         ("atlas_net", "nlohmann_json::nlohmann_json"): "PRIVATE",
-        ("atlas_net", "crypt32"): "PRIVATE",  # if(WIN32) branch is analyzed too
+        ("atlas_net", "crypt32"): "PRIVATE",
+        ("atlas_net", "ws2_32"): "PRIVATE",
         ("atlas_ui", "atlas::core"): "PUBLIC",
         ("atlas_ui", "Qt6::Widgets"): "PUBLIC",  # from ${UI_QT_LIBS}
         ("atlas_ui", "Qt6::Gui"): "PUBLIC",
@@ -94,6 +95,24 @@ def test_links_with_visibility(g):
         ("atlas_tests", "atlas::core"): "PRIVATE",
         ("atlas_tests", "atlas::net"): "PRIVATE",
     }
+
+
+def test_conditions(g):
+    found = {(u, v): e.condition for u, v, d in g.edges(data=True) for e in d["evidence"]
+             if e.condition}
+    assert found == {
+        ("atlas_net", "crypt32"): "WIN32",
+        ("atlas_net", "ws2_32"): "PLATFORM_ID:Windows",
+        ("CMakeLists.txt", "tests/CMakeLists.txt"): "ATLAS_BUILD_TESTS",
+        ("tests/CMakeLists.txt", "atlas_tests"): "ATLAS_BUILD_TESTS",
+        ("atlas_tests", "atlas::core"): "ATLAS_BUILD_TESTS",
+        ("atlas_tests", "atlas::net"): "ATLAS_BUILD_TESTS",
+    }
+
+
+def test_sources(g):
+    assert [s.path for s in g.nodes["atlas_core"]["sources"]] == [
+        "libs/core/src/geometry.cpp", "libs/core/src/tile.cpp"]
 
 
 def test_aliases_and_build_order(g):
@@ -127,7 +146,7 @@ def test_components(g):
 
 
 def test_unresolved_names(g):
-    assert nodes_of(g, Kind.UNKNOWN) == {"crypt32"}
+    assert nodes_of(g, Kind.UNKNOWN) == {"crypt32", "ws2_32"}
 
 
 def test_roots_and_cycles(g):
